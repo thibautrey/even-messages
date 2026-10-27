@@ -11,7 +11,7 @@
     "test": "node --test",
     "type-check": "tsc --noEmit",
     "qr": "evenhub qr --http --port 5173",
-    "pack": "npm run build && evenhub pack app.json dist -o messages.ehpk"
+    "pack": "npm run build && evenhub pack app.json dist --sdk-ver 0.0.16 -o messages.ehpk"
   },
   "dependencies": {
     "@evenrealities/even_hub_sdk": "0.0.16",
@@ -33,6 +33,6 @@
     "eslint-plugin-react-hooks": "^4.6.0",
     "typescript": "^5.0.0",
     "vite": "^4.4.0",
-    "@evenrealities/evenhub-cli": "0.1.13"
+    "@evenrealities/evenhub-cli": "0.2.0"
   }
 }

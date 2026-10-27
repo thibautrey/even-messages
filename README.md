@@ -171,7 +171,14 @@ even-messages/
 npm run dev      # Start dev server with hot reload
 npm run build    # Production build
 npm run preview  # Preview production build
+npm run pack     # Build and package messages.ehpk
 ```
+
+Packaging uses CLI `0.2.0` and explicitly selects our pinned SDK `0.0.16`
+with `--sdk-ver`, so a newer npm SDK cannot silently change the required
+Even App version. The minimum Even App version is `2.2.10`, matching this
+SDK's published `minAppVersion`. Update the SDK pin, packaging argument, and
+manifest floor together when upgrading the SDK.
 
 ### Testing on Glasses
 
