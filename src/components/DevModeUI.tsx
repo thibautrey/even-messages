@@ -1658,7 +1658,7 @@ function MessagesView({
   const startReply = (msg: any) => {
     setReplyTarget({
       id: msg.id,
-      senderName: msg.isSender ? "yourself" : msg.senderName || "message",
+      senderName: msg.isSender ? "your message" : msg.senderName || "message",
     });
     inputRef.current?.focus();
   };
@@ -1756,8 +1756,10 @@ function MessagesView({
               messages.map((msg) => {
                 const content = getMessageContent(msg);
                 const isImage = content.startsWith("::image:");
+                // Outgoing bubbles are already right-aligned; naming them
+                // costs a line and reads oddly, so only the clock is shown.
                 const senderLabel = msg.isSender
-                  ? "You"
+                  ? null
                   : msg.senderName || "Unknown";
 
                 return (
@@ -1772,8 +1774,14 @@ function MessagesView({
                         msg.isSender ? styles.outgoing : styles.incoming
                       }`}
                     >
-                      <span className={styles.bubbleMeta}>
-                        <span className={styles.sender}>{senderLabel}</span>
+                      <span
+                        className={`${styles.bubbleMeta} ${
+                          senderLabel ? "" : styles.bubbleMetaTimeOnly
+                        }`}
+                      >
+                        {senderLabel && (
+                          <span className={styles.sender}>{senderLabel}</span>
+                        )}
                         <span className={styles.time}>
                           {formatTime(msg.timestamp)}
                         </span>
@@ -1797,7 +1805,7 @@ function MessagesView({
                           type="button"
                           className={styles.replyAction}
                           onClick={() => startReply(msg)}
-                          aria-label={`Reply to ${senderLabel}`}
+                          aria-label={`Reply to ${senderLabel ?? "this message"}`}
                         >
                           Reply
                         </button>

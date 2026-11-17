@@ -11,6 +11,7 @@ const { buildBeeperAssetUrl, isBeeperOwnedUrl } = await import(
 const {
   alignRow,
   auditPage,
+  buildBubbleLines,
   buildInboxPage,
   buildThreadPage,
   formatClockTime,
@@ -466,4 +467,101 @@ test("the bearer token never leaves the Beeper origin", () => {
     isBeeperOwnedUrl("http://localhost:23373.evil.test/a.png", base),
     false,
   );
+});
+test("outgoing bubbles never draw a You label", () => {
+  const messages = [
+    message({ id: "m1", isSender: true, text: "see you at 8" }),
+  ];
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages,
+    selectedIndex: 0,
+  });
+  const bubble = page.texts.find((text) =>
+    text.name.startsWith("thread-bubble"),
+  );
+  const content = fromFullwidth(bubble.content);
+  assert.ok(!/\bYou\b/.test(content), `unexpected You label: ${content}`);
+  assert.match(content, /\d{2}:\d{2}/, "the clock stays visible");
+});
+
+test("the speaker name is drawn once for a run of messages", () => {
+  const messages = [
+    message({ id: "m1", text: "first" }),
+    message({ id: "m2", text: "second" }),
+    message({ id: "m3", senderName: "Bob", text: "third" }),
+  ];
+  const first = buildBubbleLines(messages, 0, false);
+  const second = buildBubbleLines(messages, 1, false);
+  const third = buildBubbleLines(messages, 2, false);
+
+  assert.ok(first[0].includes("Alice"), "first bubble names the speaker");
+  assert.ok(!second.join("\n").includes("Alice"), "repeat is not re-labelled");
+  assert.ok(third[0].includes("Bob"), "a new speaker is labelled");
+});
+
+test("the clock sits on the last body line when it fits", () => {
+  const messages = [message({ id: "m1", isSender: true, text: "ok" })];
+  const lines = buildBubbleLines(messages, 0, false);
+  assert.equal(lines.length, 1, "single line carries both text and clock");
+  assert.ok(lines[0].includes("ok"));
+  assert.match(lines[0], /\d{2}:\d{2}$/);
+});
+
+test("thread bubbles stay inside the display and never overlap", () => {
+  const messages = Array.from({ length: 8 }, (_, index) =>
+    message({
+      id: `m${index}`,
+      text: "a fairly long message that wraps over several lines",
+      isSender: index % 2 === 1,
+    }),
+  );
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages,
+    selectedIndex: 7,
+  });
+  const bubbles = page.texts.filter((text) =>
+    text.name.startsWith("thread-bubble"),
+  );
+  assert.ok(bubbles.length >= 2, "several bubbles fit on screen");
+
+  let previousBottom = 0;
+  for (const bubble of bubbles) {
+    assert.ok(bubble.x >= 0, "bubble starts inside the display");
+    assert.ok(
+      bubble.x + bubble.width <= GLASSES_WIDTH,
+      "bubble ends inside the display",
+    );
+    assert.ok(
+      bubble.y + bubble.height <= 260,
+      "bubble stays above the footer",
+    );
+    assert.ok(bubble.y >= previousBottom, "bubbles do not overlap");
+    previousBottom = bubble.y + bubble.height;
+  }
+  assert.deepEqual(auditPage(page).issues, []);
+});
+
+test("bubble width follows the longest line and stays within limits", () => {
+  const messages = [
+    message({ id: "m1", text: "short" }),
+    message({
+      id: "m2",
+      text: "a much longer message that should widen the bubble",
+    }),
+  ];
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages,
+    selectedIndex: 0,
+  });
+  const bubbles = page.texts.filter((text) =>
+    text.name.startsWith("thread-bubble"),
+  );
+  assert.ok(bubbles[1].width >= bubbles[0].width);
+  assert.ok(bubbles[1].width <= 496);
 });

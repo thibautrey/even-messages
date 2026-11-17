@@ -54,14 +54,19 @@ export const PAGE_COLUMNS = 27;
 /** Thread bubbles. */
 export const THREAD_AREA_Y = HEADER_H + 2;
 export const THREAD_AREA_H = FOOTER_Y - THREAD_AREA_Y - 2;
-export const THREAD_BUBBLE_MAX_LINES = 2;
-export const THREAD_BUBBLE_PAD = 3;
+export const THREAD_BUBBLE_MAX_LINES = 3;
+export const THREAD_BUBBLE_PAD = 2;
+/** Vertical gap between two stacked bubbles. */
+export const THREAD_BUBBLE_GAP = 1;
 export const THREAD_LEFT_X = 8;
-/** Widest bubble allowed (leaves the opposite side visually open). */
-export const THREAD_BUBBLE_MAX_W = 430;
+/** Widest bubble allowed (still leaves the opposite side visually open). */
+export const THREAD_BUBBLE_MAX_W = 496;
 export const THREAD_BUBBLE_MIN_W = 150;
-/** Character columns inside a full-width bubble. */
-export const THREAD_COLUMNS = 19;
+/**
+ * Character columns inside a bubble, derived from the widest bubble so text is
+ * never clipped: (496 - 2*2 padding - 6 border slack) / 21px glyph pitch = 23.
+ */
+export const THREAD_COLUMNS = 23;
 /** Horizontal pitch of one fullwidth glyph on the G2 at the default font. */
 export const CHAR_WIDTH = 21;
 
@@ -604,6 +609,65 @@ export interface BubbleSpec {
   selected: boolean;
 }
 
+/** True when the bubble above is from the same speaker (grouped run). */
+function isSameSpeaker(previous: ThreadModel | undefined, current: ThreadModel): boolean {
+  if (!previous) return false;
+  if (previous.isSender !== current.isSender) return false;
+  const currentName = current.senderName || current.senderID || "";
+  const previousName = previous.senderName || previous.senderID || "";
+  return currentName === previousName;
+}
+
+/**
+ * Lay out one bubble's text.
+ *
+ * Chrome is kept minimal so more messages fit on screen:
+ * - the speaker name is only drawn when the speaker changes (and never "You"
+ *   for outgoing bubbles, which are already right-aligned);
+ * - the clock is right-aligned on the name line, or on the last body line when
+ *   no name is drawn, instead of taking a full line of its own.
+ */
+export function buildBubbleLines(
+  messages: ThreadModel[],
+  index: number,
+  selectedRendered: boolean,
+  columns: number = THREAD_COLUMNS,
+  maxBodyLines: number = THREAD_BUBBLE_MAX_LINES,
+): string[] {
+  const msg = messages[index];
+  const marker = selectedRendered ? "\u25B8 " : "";
+  const showName = !msg.isSender && !isSameSpeaker(messages[index - 1], msg);
+  const name = truncateName(msg.senderName || msg.senderID || "Unknown", 12);
+  const time = formatClockTime(msg.timestamp);
+  const body = wrapColumns(
+    stripUnsupportedChars(msg.text || (msg.hasImage ? "[Image]" : "")),
+    columns,
+  ).slice(0, maxBodyLines);
+  const bodyLines = body.length > 0 ? body : [""];
+
+  const lines: string[] = [];
+  if (showName) {
+    lines.push(alignRow(`${marker}${name}`, time, columns));
+    bodyLines.forEach((line) => lines.push(line));
+    return lines;
+  }
+
+  bodyLines.forEach((line, position) => {
+    lines.push(position === 0 ? `${marker}${line}` : line);
+  });
+
+  // Append the clock to the last body line when there is room; otherwise it
+  // gets its own small line so text is never truncated.
+  const lastIndex = lines.length - 1;
+  if (lines[lastIndex].length + time.length + 1 <= columns) {
+    lines[lastIndex] = alignRow(lines[lastIndex].trimEnd(), time, columns);
+  } else {
+    lines.push(alignRow("", time, columns));
+  }
+
+  return lines;
+}
+
 /**
  * Packs bubbles around the selected message so it is always visible.
  * Bubbles grow upward for older messages and downward for newer ones.
@@ -619,22 +683,26 @@ export function packThreadBubbles(
   }
 
   const selected = Math.max(0, Math.min(messages.length - 1, selectedIndex));
-  const heightOf = (index: number) => {
-    const msg = messages[index];
-    const body = wrapColumns(
-      stripUnsupportedChars(msg.text || (msg.hasImage ? "[Image]" : "")),
-      columns,
-    ).slice(0, THREAD_BUBBLE_MAX_LINES);
-    const lines = 1 + Math.max(1, body.length);
-    return Math.min(
+
+  // One measurement used by both the packing decision and the rendering, so a
+  // packed bubble can never end up taller than the space reserved for it.
+  const measure = (index: number, isSelected: boolean) => {
+    const content = buildBubbleLines(messages, index, isSelected, columns);
+    const height = Math.min(
       areaHeight,
-      Math.max(MIN_CONTAINER_SIZE, lines * LINE_HEIGHT + THREAD_BUBBLE_PAD * 2),
+      Math.max(
+        MIN_CONTAINER_SIZE,
+        content.length * LINE_HEIGHT + THREAD_BUBBLE_PAD * 2 + 2,
+      ),
     );
+    return { lines: content.length, height, content };
   };
+
+  const heightOf = (index: number) => measure(index, false).height + THREAD_BUBBLE_GAP;
 
   let start = selected;
   let end = selected;
-  let used = heightOf(selected);
+  let used = measure(selected, true).height;
 
   let grew = true;
   while (grew) {
@@ -662,25 +730,12 @@ export function packThreadBubbles(
   for (let index = start; index <= end; index += 1) {
     const msg = messages[index];
     const isSender = msg.isSender;
-    const senderLabel = isSender
-      ? "You"
-      : truncateName(msg.senderName || msg.senderID || "Unknown", 10);
-    const title = `${senderLabel} - ${formatClockTime(msg.timestamp)}`;
-    const body = wrapColumns(
-      stripUnsupportedChars(msg.text || (msg.hasImage ? "[Image]" : "")),
-      columns,
-    ).slice(0, THREAD_BUBBLE_MAX_LINES);
+    // Outgoing bubbles are already right-aligned; a "You" label only costs a
+    // line of width, so own messages keep the clock alone.
     const selectedBubble = index === selected;
-    const marker = selectedBubble ? "\u25B8 " : "  ";
-    const heading = clip(`${marker}${title}`, columns);
-    const contentLines = [heading, ...body.map((line) => `  ${line}`)];
-    const height = Math.min(
-      areaHeight,
-      Math.max(
-        MIN_CONTAINER_SIZE,
-        contentLines.length * LINE_HEIGHT + THREAD_BUBBLE_PAD * 2 + 2,
-      ),
-    );
+    const measured = measure(index, selectedBubble);
+    const contentLines = measured.content;
+    const height = measured.height;
     const longest = Math.max(...contentLines.map((line) => line.length));
     const width = Math.min(
       THREAD_BUBBLE_MAX_W,
@@ -701,7 +756,7 @@ export function packThreadBubbles(
       isSender,
       selected: selectedBubble,
     });
-    cursor += height + 2;
+    cursor += height + THREAD_BUBBLE_GAP;
   }
 
   return {

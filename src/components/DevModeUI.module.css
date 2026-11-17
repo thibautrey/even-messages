@@ -524,6 +524,10 @@ body {
   margin-bottom: 0.25rem;
 }
 
+.bubbleMetaTimeOnly {
+  justify-content: flex-end;
+}
+
 .bubbleMeta .time {
   display: inline;
   margin: 0;
