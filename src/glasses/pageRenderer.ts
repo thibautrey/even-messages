@@ -35,7 +35,10 @@ export type PageSendResult = "rebuilt" | "upgraded" | "unchanged" | "failed";
 
 export interface PageSenderDeps {
   bridge: EvenAppBridge;
-  loadImage: (key: string) => Promise<Uint8Array | null>;
+  loadImage: (
+    key: string,
+    fallbackKey?: string,
+  ) => Promise<Uint8Array | null>;
   log?: (message: string, detail?: unknown) => void;
 }
 
@@ -191,7 +194,10 @@ export class PageSender {
     for (const image of page.images) {
       const key = `${image.imageKey}:${image.width}x${image.height}:${image.id}`;
       if (this.sentImages.get(image.id) === key) continue;
-      const bytes = await this.deps.loadImage(image.imageKey);
+      const bytes = await this.deps.loadImage(
+        image.imageKey,
+        image.fallbackKey,
+      );
       if (!bytes || bytes.length === 0) continue;
       try {
         await this.deps.bridge.updateImageRawData(

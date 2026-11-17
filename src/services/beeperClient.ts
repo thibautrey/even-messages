@@ -37,7 +37,11 @@ export interface BeeperChat {
   id: string
   localChatID?: string
   accountID: string
+  /** Display-only account/network name (e.g. "WhatsApp"). */
+  network?: string
   title: string
+  /** Chat avatar: remote URL, media URL, data URL or local file URL. */
+  imgURL?: string | null
   type: 'single' | 'group'
   participants: {
     items: BeeperUser[]
@@ -58,6 +62,8 @@ export interface BeeperUser {
   id: string
   username?: string
   fullName?: string
+  /** Avatar image URL (remote, media, data or local file URL). */
+  imgURL?: string
   cannotMessage?: boolean
   isSelf?: boolean
 }
@@ -436,6 +442,44 @@ export class BeeperClient {
         .filter((chat: BeeperChat | null): chat is BeeperChat => chat !== null),
       cursor: data.oldestCursor || data.cursor,
     }
+  }
+
+  /**
+   * Absolute, authenticated URL for an image the API can serve.
+   *
+   * Beeper returns mxc://, localmxc://, file:// URLs and bare local file
+   * paths; all of them go through /v1/assets/serve. Plain http(s)/data URLs
+   * are used as-is.
+   */
+  resolveAssetUrl(assetUrl: string): string {
+    const trimmed = assetUrl.trim()
+    if (!trimmed) return ''
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('data:')) {
+      return trimmed
+    }
+    const normalized = trimmed.startsWith('mxc://') ||
+      trimmed.startsWith('localmxc://') ||
+      trimmed.startsWith('file://')
+      ? trimmed
+      : `file://${trimmed}`
+    return `${this.baseUrl}/v1/assets/serve?url=${encodeURIComponent(normalized)}`
+  }
+
+  /**
+   * Fetch an asset with the bearer token. `<img src="...">` cannot send the
+   * Authorization header, so images must be downloaded as blobs.
+   */
+  async fetchAsset(assetUrl: string): Promise<Blob> {
+    const url = this.resolveAssetUrl(assetUrl)
+    if (!url) {
+      throw new Error('Empty asset URL')
+    }
+
+    const response = await fetch(url, { headers: this.headers })
+    if (!response.ok) {
+      throw new Error(`Failed to fetch asset (${response.status})`)
+    }
+    return response.blob()
   }
 
   /**

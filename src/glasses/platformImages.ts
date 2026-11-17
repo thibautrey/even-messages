@@ -458,6 +458,89 @@ function getAvatarTag(platformId: string): string {
   return tags[platform] || '--';
 }
 
+const photoAvatarCache: Map<string, string> = new Map();
+
+/** Load an image element from any browser-loadable source (blob or data URL). */
+export function loadImageSource(source: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to load avatar image'));
+    img.src = source;
+  });
+}
+
+/**
+ * Draw a real profile picture as a circular avatar, matching the platform
+ * disc size and ring used by the fallback initials.
+ */
+export async function getImageAvatarPng(
+  source: string,
+  size: number = AVATAR_DEFAULT_SIZE,
+): Promise<number[]> {
+  const cacheKey = `photo-${source}-${size}`;
+  const cached = photoAvatarCache.get(cacheKey);
+  if (cached) {
+    return pngDataUrlToBytes(cached);
+  }
+
+  const img = await loadImageSource(source);
+  if (!img.naturalWidth || !img.naturalHeight) {
+    throw new Error('Avatar decoded without dimensions');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not get canvas context');
+  }
+
+  const center = size / 2;
+  const ringWidth = Math.max(2, Math.round(size / 14));
+
+  ctx.clearRect(0, 0, size, size);
+  // Dark disc so transparent avatars still read on the glasses.
+  ctx.beginPath();
+  ctx.arc(center, center, center - ringWidth, 0, Math.PI * 2);
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fill();
+
+  // Square-crop the source, then clip it to the disc.
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(center, center, center - ringWidth, 0, Math.PI * 2);
+  ctx.clip();
+  const side = Math.min(img.naturalWidth, img.naturalHeight);
+  const sx = (img.naturalWidth - side) / 2;
+  const sy = (img.naturalHeight - side) / 2;
+  const inner = size - ringWidth * 2;
+  ctx.drawImage(
+    img,
+    sx,
+    sy,
+    side,
+    side,
+    ringWidth,
+    ringWidth,
+    inner,
+    inner,
+  );
+  ctx.restore();
+
+  // Ring.
+  ctx.beginPath();
+  ctx.arc(center, center, center - ringWidth / 2 - 0.5, 0, Math.PI * 2);
+  ctx.strokeStyle = '#e8e8e8';
+  ctx.lineWidth = ringWidth;
+  ctx.stroke();
+
+  const dataUrl = canvas.toDataURL('image/png');
+  photoAvatarCache.set(cacheKey, dataUrl);
+  return pngDataUrlToBytes(dataUrl);
+}
+
 /**
  * Render a single platform avatar: dark blue disc, bright ring and a
  * two-letter tag, matching the bordered card look of the Inbox.

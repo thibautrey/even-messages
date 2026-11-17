@@ -24,7 +24,7 @@ export const MIN_CONTAINER_SIZE = 20;
 /** Maximum height accepted by the firmware for image containers. */
 export const MAX_IMAGE_HEIGHT = 144;
 
-/** Header band at the top of every page (single line). */
+/** Header band of the thread page (single line). */
 export const HEADER_Y = 0;
 export const HEADER_H = 27;
 /** Footer band at the bottom of every page (single line). */
@@ -32,12 +32,13 @@ export const FOOTER_Y = 260;
 export const FOOTER_H = 28;
 
 /**
- * Inbox cards: 4 rich rows of two lines.
- * 25 + 4*58 + 3*1 = 260, leaving one line for the footer.
+ * Inbox cards: 4 rich rows of two lines. The inbox has no title bar, so the
+ * cards start at the top of the display:
+ * 4 + 4*62 + 3*1 = 255, leaving the footer band free.
  */
 export const INBOX_CARD_COUNT = 4;
-export const INBOX_CARD_Y = 25;
-export const INBOX_CARD_H = 58;
+export const INBOX_CARD_Y = 4;
+export const INBOX_CARD_H = 62;
 export const INBOX_CARD_GAP = 1;
 export const INBOX_CARD_X = 8;
 export const INBOX_CARD_W = GLASSES_WIDTH - 16;
@@ -99,6 +100,8 @@ export interface ImageBoxSpec {
   height: number;
   /** Key used to look up the encoded PNG for this box. */
   imageKey: string;
+  /** Platform id drawn when the real avatar cannot be loaded. */
+  fallbackKey?: string;
 }
 
 export interface MenuItemSpec {
@@ -123,6 +126,11 @@ export interface InboxModel {
   unreadCount: number;
   lastActivity: string;
   previewText?: string | null;
+  /**
+   * Real Beeper avatar for the chat (remote, media, data or local file URL).
+   * When absent the platform disc is drawn instead.
+   */
+  avatarUrl?: string | null;
 }
 
 export interface ThreadModel {
@@ -318,34 +326,6 @@ export function getPlatformTag(accountId: string): string {
   return letters.slice(0, 2).toUpperCase();
 }
 
-/** "Inbox - 3 new" header title. */
-export function summarizeUnread(
-  chats: InboxModel[],
-): { unreadChats: number; unreadMessages: number } {
-  let unreadChats = 0;
-  let unreadMessages = 0;
-  for (const chat of chats) {
-    if (chat.unreadCount > 0) {
-      unreadChats += 1;
-      unreadMessages += chat.unreadCount;
-    }
-  }
-  return { unreadChats, unreadMessages };
-}
-
-export function buildInboxHeader(
-  chats: InboxModel[],
-  filterLabel: string,
-  now: number,
-): string {
-  const { unreadChats } = summarizeUnread(chats);
-  const left = unreadChats > 0
-    ? `${filterLabel} - ${unreadChats} new`
-    : filterLabel;
-  const right = formatClockTime(new Date(now).toISOString());
-  return alignRow(left, right, PAGE_COLUMNS);
-}
-
 export function buildEmptyPreview(model: InboxModel): string {
   if (model.previewText && model.previewText.trim()) {
     return model.previewText.replace(/\s+/g, " ").trim();
@@ -358,7 +338,8 @@ export function buildEmptyPreview(model: InboxModel): string {
 export interface InboxPageOptions {
   chats: InboxModel[];
   highlightedIndex: number;
-  filterLabel: string;
+  /** Optional platform tag shown in the footer when the inbox is filtered. */
+  filterTag?: string;
   now?: number;
   withAvatars?: boolean;
   windowStart?: number;
@@ -428,30 +409,9 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
   const texts: TextBoxSpec[] = [];
   const images: ImageBoxSpec[] = [];
 
-  const headerText = buildInboxHeader(
-    options.chats,
-    options.filterLabel,
-    now,
-  );
-  texts.push({
-    kind: "text",
-    id: PAGE_CONTAINER.HEADER_ID,
-    name: PAGE_CONTAINER.HEADER_NAME,
-    x: 0,
-    y: HEADER_Y,
-    width: GLASSES_WIDTH,
-    height: HEADER_H,
-    content: toFullwidth(headerText),
-    borderWidth: 0,
-    borderColor: 0,
-    borderRadius: 0,
-    padding: 2,
-    brightness: 4,
-    capture: false,
-  });
-
   const footerHints: string[] = [];
   if (options.demoMode) footerHints.push("DEMO");
+  if (options.filterTag) footerHints.push(options.filterTag);
   if (options.chats.length > 0) {
     footerHints.push(`${options.highlightedIndex + 1}/${options.chats.length}`);
   }
@@ -547,7 +507,8 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
           y: rowY + Math.round((INBOX_CARD_H - INBOX_AVATAR_SIZE) / 2),
           width: INBOX_AVATAR_SIZE,
           height: INBOX_AVATAR_SIZE,
-          imageKey: chat.accountId || "other",
+          imageKey: chat.avatarUrl || chat.accountId || "other",
+          fallbackKey: chat.accountId || "other",
         });
       }
     }

@@ -34,6 +34,7 @@ import {
   TextContainerUpgrade,
 } from "@evenrealities/even_hub_sdk";
 import {
+  getImageAvatarPng,
   getPlatformAvatarPng,
   pngDataUrlToBytes,
 } from "./platformImages";
@@ -48,6 +49,12 @@ import {
 } from "./inboxLayout";
 import { PageSender } from "./pageRenderer";
 import { describeChatPreview } from "../utils/chatPreview";
+import {
+  buildBeeperAssetUrl,
+  clearBeeperImageCache,
+  loadBeeperImageObjectUrl,
+  normalizeBeeperBaseUrl,
+} from "../utils/beeperAssets";
 import type { SpeechApiConfig } from "../services";
 
 // ═══════════════════════════════════════════════════════════════
@@ -67,7 +74,6 @@ const MESSAGE_MEDIA_IMAGE_X = Math.floor(
   (GLASSES_DISPLAY_WIDTH - MESSAGE_MEDIA_IMAGE_WIDTH) / 2,
 );
 const MESSAGE_MEDIA_IMAGE_Y = 0;
-const DEFAULT_BEEPER_BASE_URL = "http://localhost:23373";
 /** Chats pulled per inbox refresh (API allows 1-200, default 25). */
 const CHAT_LIST_LIMIT = 50;
 
@@ -157,6 +163,8 @@ type MessageAttachmentRecord = NonNullable<
 
 const messageMediaImageCache = new Map<string, Uint8Array>();
 const failedMessageMediaImageUrls = new Set<string>();
+/** Token for the active Beeper connection, used to download images. */
+let currentBeeperToken: string | null = null;
 
 // ═══════════════════════════════════════════════════════════════
 // PERSISTENCE (Using Even SDK Storage)
@@ -351,30 +359,12 @@ function getMessageDetailWrappedBody(msg: BeeperMessage): string[] {
   return wrapText(body, DISPLAY_WIDTH - 2);
 }
 
-function normalizeBeeperBaseUrl(baseUrl?: string): string {
-  return (baseUrl || DEFAULT_BEEPER_BASE_URL).replace(/\/v1\/?$/, "").replace(/\/$/, "");
-}
-
 function getAttachmentString(
   attachment: MessageAttachmentRecord,
   key: string,
 ): string | null {
   const value = attachment[key];
   return typeof value === "string" && value.trim() ? value : null;
-}
-
-function buildBeeperAssetUrl(baseUrl: string, assetUrl: string): string {
-  if (!assetUrl) return "";
-
-  if (assetUrl.startsWith("/")) {
-    return `${normalizeBeeperBaseUrl(baseUrl)}${assetUrl}`;
-  }
-
-  if (assetUrl.startsWith("mxc://") || /^https?:\/\//i.test(assetUrl)) {
-    return `${normalizeBeeperBaseUrl(baseUrl)}/v1/assets/serve?url=${encodeURIComponent(assetUrl)}`;
-  }
-
-  return assetUrl;
 }
 
 function isImageAttachment(
@@ -456,7 +446,8 @@ async function loadMessageMediaImageBytes(url: string): Promise<Uint8Array> {
   }
 
   try {
-    const img = await loadImageElement(url);
+    const source = await loadBeeperImageObjectUrl(url, currentBeeperToken);
+    const img = await loadImageElement(source);
     if (!img.naturalWidth || !img.naturalHeight) {
       throw new Error("Image decoded without dimensions");
     }
@@ -901,6 +892,14 @@ export function GlassesUI({
   );
 
   const beeper = beeperConfig ? new BeeperClient(beeperConfig) : null;
+
+  // Images need the bearer token and cannot travel in an <img> request.
+  useEffect(() => {
+    currentBeeperToken = beeperConfig?.token ?? null;
+    if (!beeperConfig?.token) {
+      clearBeeperImageCache();
+    }
+  }, [beeperConfig?.token]);
 
   useEffect(() => {
     stateRef.current = state;
@@ -2445,15 +2444,26 @@ export function GlassesUI({
   );
 
   const toInboxModels = useCallback(
-    (chats: BeeperChat[]): InboxModel[] =>
-      chats.map((chat) => ({
-        id: chat.id,
-        title: chat.title,
-        accountId: chat.accountID,
-        unreadCount: chat.unreadCount,
-        lastActivity: chat.lastActivity,
-        previewText: describeChatPreview(chat.preview),
-      })),
+    (chats: BeeperChat[], baseUrl?: string): InboxModel[] =>
+      chats.map((chat) => {
+        // Prefer the chat avatar; for direct chats fall back to the other
+        // participant's profile picture before the platform disc.
+        const participantAvatar = chat.participants?.items?.find(
+          (participant) => !participant.isSelf && participant.imgURL,
+        )?.imgURL;
+        const rawAvatar = chat.imgURL || participantAvatar || null;
+        return {
+          id: chat.id,
+          title: chat.title,
+          accountId: chat.accountID,
+          unreadCount: chat.unreadCount,
+          lastActivity: chat.lastActivity,
+          previewText: describeChatPreview(chat.preview),
+          avatarUrl: rawAvatar
+            ? buildBeeperAssetUrl(baseUrl || "", rawAvatar)
+            : null,
+        };
+      }),
     [],
   );
 
@@ -2471,15 +2481,34 @@ export function GlassesUI({
     [],
   );
 
-  const loadAvatarBytes = useCallback(async (key: string) => {
-    try {
-      const bytes = await getPlatformAvatarPng(key);
-      return new Uint8Array(bytes);
-    } catch (e) {
-      console.warn("[GlassesUI] Avatar generation failed:", e);
-      return null;
-    }
-  }, []);
+  const loadAvatarBytes = useCallback(
+    async (key: string, fallbackKey?: string) => {
+      // Real Beeper avatars arrive as URLs; platform ids draw the disc.
+      if (/^(https?:|data:|blob:)/i.test(key)) {
+        try {
+          const source = await loadBeeperImageObjectUrl(key, currentBeeperToken);
+          const bytes = await getImageAvatarPng(source);
+          return new Uint8Array(bytes);
+        } catch (e) {
+          console.warn(
+            "[GlassesUI] Beeper avatar unavailable, using platform disc:",
+            e,
+          );
+          if (!fallbackKey) return null;
+          key = fallbackKey;
+        }
+      }
+
+      try {
+        const bytes = await getPlatformAvatarPng(key);
+        return new Uint8Array(bytes);
+      } catch (e) {
+        console.warn("[GlassesUI] Avatar generation failed:", e);
+        return null;
+      }
+    },
+    [],
+  );
 
   /**
    * Contextual menu on the Inbox is the account filter (it replaces the old
@@ -2530,14 +2559,13 @@ export function GlassesUI({
 
   const buildCurrentPage = useCallback(
     (snapshot: AppState, nav: GlassNavState): PageSpec | null => {
-      const inboxChats = toInboxModels(snapshot.chats);
+      const inboxChats = toInboxModels(snapshot.chats, beeperConfig?.baseUrl);
 
       switch (snapshot.currentScreen) {
         case "startup":
           return buildInboxPage({
             chats: [],
             highlightedIndex: 0,
-            filterLabel: "Message Lens",
             loading: true,
           }).page;
 
@@ -2545,11 +2573,11 @@ export function GlassesUI({
           const result = buildInboxPage({
             chats: inboxChats,
             highlightedIndex: nav.highlightedIndex,
-            filterLabel: snapshot.demoMode
-              ? "Inbox DEMO"
+            filterTag: snapshot.demoMode
+              ? "DEMO"
               : snapshot.selectedAccount
-                ? `${getPlatformTag(snapshot.selectedAccount)} chats`
-                : "Inbox",
+                ? getPlatformTag(snapshot.selectedAccount)
+                : undefined,
             loading: snapshot.isLoading,
             setupRequired: snapshot.setupRequired,
             loadFailed: snapshot.messageLoadFailed && snapshot.chats.length === 0,

@@ -158,7 +158,6 @@ export function LensPreview({ mode }: { mode: "inbox" | "thread" | "reply" }) {
         ? buildInboxPage({
             chats: DEMO_INBOX,
             highlightedIndex: selected,
-            filterLabel: "Inbox",
             withAvatars: true,
             now: Date.now(),
           }).page

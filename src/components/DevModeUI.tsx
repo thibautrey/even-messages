@@ -13,8 +13,90 @@ import {
 } from "../services";
 import { PlatformIcon, normalizePlatform, PLATFORM_COLORS } from "./PlatformIcon";
 import { describeChatPreview } from "../utils/chatPreview";
+import { buildBeeperAssetUrl, loadBeeperImageObjectUrl } from "../utils/beeperAssets";
 import { formatRelativeTime, getPlatformTag } from "../glasses/inboxLayout";
 import styles from "./DevModeUI.module.css";
+
+/**
+ * Resolve a Beeper asset URL into a blob URL.
+ *
+ * The API needs a bearer token, so an <img src> pointing at
+ * /v1/assets/serve answers 401; images have to be downloaded first.
+ */
+function useBeeperImageUrl(
+  assetUrl: string | null | undefined,
+  token: string | null | undefined,
+): string | null {
+  const [resolved, setResolved] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setResolved(null);
+    if (!assetUrl || !token) return;
+
+    loadBeeperImageObjectUrl(assetUrl, token)
+      .then((objectUrl) => {
+        if (!cancelled) setResolved(objectUrl);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.warn("[DevModeUI] Image unavailable:", error);
+          setResolved(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [assetUrl, token]);
+
+  return resolved;
+}
+
+function ChatAvatar({
+  chat,
+  baseUrl,
+  token,
+  size,
+}: {
+  chat: BeeperChat;
+  baseUrl?: string;
+  token?: string;
+  size: number;
+}) {
+  const raw =
+    chat.imgURL ||
+    chat.participants?.items?.find(
+      (participant) => !participant.isSelf && participant.imgURL,
+    )?.imgURL ||
+    null;
+  const assetUrl = raw && baseUrl ? buildBeeperAssetUrl(baseUrl, raw) : null;
+  const resolved = useBeeperImageUrl(assetUrl, token);
+
+  if (resolved) {
+    return (
+      <img
+        src={resolved}
+        alt=""
+        className={styles.avatarImage}
+        width={size}
+        height={size}
+      />
+    );
+  }
+
+  return <PlatformIcon platformId={chat.accountID} size={Math.round(size * 0.5)} />;
+}
+
+function MessageMedia({ assetUrl, token }: { assetUrl: string; token?: string }) {
+  const resolved = useBeeperImageUrl(assetUrl, token);
+  if (!resolved) {
+    return <p className={styles.content}>[Image]</p>;
+  }
+  return (
+    <img src={resolved} alt="Shared image" className={styles.messageImage} />
+  );
+}
 
 const TAILSCALE_SETUP_URL =
   "https://github.com/thibautrey/even-messages/blob/main/docs/TAILSCALE_SETUP.md";
@@ -569,9 +651,11 @@ export function DevModeUI({
                             borderColor: PLATFORM_COLORS[normalizePlatform(chat.accountID)],
                           }}
                         >
-                          <PlatformIcon
-                            platformId={chat.accountID}
-                            size={18}
+                          <ChatAvatar
+                            chat={chat}
+                            baseUrl={apiConfig?.baseUrl}
+                            token={apiConfig?.token}
+                            size={36}
                           />
                         </span>
                         <span className={styles.inboxBody}>
@@ -1593,9 +1677,7 @@ function MessagesView({
         case "IMAGE":
         case "VIDEO":
           if (attachment.srcURL) {
-            // For images, return the URL to load via assets/serve
-            const encodedUrl = encodeURIComponent(attachment.srcURL);
-            return `::image:${baseUrl}/v1/assets/serve?url=${encodedUrl}`;
+            return `::image:${buildBeeperAssetUrl(baseUrl, attachment.srcURL)}`;
           }
           return "[Image]";
         case "VOICE":
@@ -1688,10 +1770,9 @@ function MessagesView({
                         </span>
                       </span>
                       {isImage ? (
-                        <img
-                          src={content.replace("::image:", "")}
-                          alt="Shared image"
-                          className={styles.messageImage}
+                        <MessageMedia
+                          assetUrl={content.replace("::image:", "")}
+                          token={apiConfig?.token ?? undefined}
                         />
                       ) : (
                         <p className={styles.content}>{content}</p>

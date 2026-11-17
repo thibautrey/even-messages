@@ -787,9 +787,17 @@ body {
   width: 36px;
   height: 36px;
   flex-shrink: 0;
+  overflow: hidden;
   border: 1.5px solid var(--color-bc-4th);
   border-radius: 50%;
   background: var(--color-bc-2nd);
+}
+
+.avatarImage {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
 }
 
 .inboxBody {

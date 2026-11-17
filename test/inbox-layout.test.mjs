@@ -4,6 +4,7 @@ import test from "node:test";
 const layout = await import("../src/glasses/inboxLayout.ts");
 const { describeChatPreview } = await import("../src/utils/chatPreview.ts");
 const { normalizeChat } = await import("../src/services/beeperClient.ts");
+const { buildBeeperAssetUrl } = await import("../src/utils/beeperAssets.ts");
 
 const {
   alignRow,
@@ -164,7 +165,6 @@ test("inbox page renders bordered cards with avatars and metadata", () => {
   const result = buildInboxPage({
     chats,
     highlightedIndex: 4,
-    filterLabel: "Inbox",
     now: NOW,
   });
 
@@ -188,9 +188,7 @@ test("inbox page renders bordered cards with avatars and metadata", () => {
     assert.ok(card.borderRadius > 0);
   }
 
-  const selected = cards.find(
-    (card) => card.brightness === 4 && card.name !== "inbox-header",
-  );
+  const selected = cards.find((card) => card.brightness === 4);
   assert.ok(selected, "selected card is highlighted");
   assert.ok(fromFullwidth(selected.content).includes("\u25B8"));
   assert.ok(fromFullwidth(cards[0].content).includes("WA"));
@@ -201,7 +199,6 @@ test("inbox page without avatars widens cards and drops images", () => {
   const result = buildInboxPage({
     chats: [chat()],
     highlightedIndex: 0,
-    filterLabel: "Inbox",
     now: NOW,
     withAvatars: false,
   });
@@ -214,7 +211,6 @@ test("inbox page exposes loading, error and empty states", () => {
   const loading = buildInboxPage({
     chats: [],
     highlightedIndex: 0,
-    filterLabel: "Inbox",
     now: NOW,
     loading: true,
   });
@@ -227,7 +223,6 @@ test("inbox page exposes loading, error and empty states", () => {
   const failed = buildInboxPage({
     chats: [],
     highlightedIndex: 0,
-    filterLabel: "Inbox",
     now: NOW,
     loadFailed: true,
   });
@@ -240,7 +235,6 @@ test("inbox page exposes loading, error and empty states", () => {
   const empty = buildInboxPage({
     chats: [],
     highlightedIndex: 0,
-    filterLabel: "Inbox",
     now: NOW,
   });
   assert.ok(
@@ -256,7 +250,6 @@ test("inbox menu lists all chats plus accounts, capped at ten", () => {
   const result = buildInboxPage({
     chats: [chat({ accountId: "whatsapp" })],
     highlightedIndex: 0,
-    filterLabel: "Inbox",
     now: NOW,
     menuAccounts: accounts,
   });
@@ -368,7 +361,6 @@ test("auditPage rejects oversized and overflowing pages", () => {
   const base = buildInboxPage({
     chats: [chat()],
     highlightedIndex: 0,
-    filterLabel: "Inbox",
     now: NOW,
   }).page;
 
@@ -387,4 +379,79 @@ test("auditPage rejects oversized and overflowing pages", () => {
     ),
   };
   assert.ok(auditPage(overflowing).issues.some((issue) => issue.includes("overflows")));
+});
+
+test("inbox has no title bar and starts cards at the top", () => {
+  const page = buildInboxPage({
+    chats: [chat()],
+    highlightedIndex: 0,
+    now: NOW,
+  }).page;
+
+  const header = page.texts.find((text) => text.name === "page-header");
+  assert.equal(header, undefined, "inbox must not render a title bar");
+
+  const card = page.texts.find((text) =>
+    text.name.startsWith("inbox-card"),
+  );
+  assert.ok(card.y <= 6, `cards start at the top, got y=${card.y}`);
+  assert.ok(card.y + card.height <= 260, "cards stay above the footer");
+
+  const footer = page.texts.find((text) => text.name === "page-footer");
+  assert.ok(!fromFullwidth(footer.content).match(/\d{2}:\d{2}/), "no clock in the inbox");
+  assert.deepEqual(auditPage(page).issues, []);
+});
+
+test("inbox footer carries the active platform filter", () => {
+  const page = buildInboxPage({
+    chats: [chat()],
+    highlightedIndex: 0,
+    now: NOW,
+    filterTag: "TG",
+  }).page;
+  const footer = page.texts.find((text) => text.name === "page-footer");
+  assert.ok(fromFullwidth(footer.content).includes("TG"));
+});
+
+test("chat avatars fall back from chat image to participant image", () => {
+  const result = buildInboxPage({
+    chats: [
+      chat({ avatarUrl: "http://localhost:23373/v1/assets/serve?url=a" }),
+      chat({ id: "b", avatarUrl: null }),
+    ],
+    highlightedIndex: 0,
+    now: NOW,
+  });
+
+  assert.equal(
+    result.page.images[0].imageKey,
+    "http://localhost:23373/v1/assets/serve?url=a",
+  );
+  assert.equal(result.page.images[0].fallbackKey, "whatsapp");
+  assert.equal(result.page.images[1].imageKey, "whatsapp");
+});
+
+test("asset URLs route mxc, local files and http through the API", () => {
+  const base = "http://localhost:23373";
+  assert.equal(
+    buildBeeperAssetUrl(base, "mxc://example.org/abc"),
+    `${base}/v1/assets/serve?url=${encodeURIComponent("mxc://example.org/abc")}`,
+  );
+  assert.equal(
+    buildBeeperAssetUrl(base, "localmxc://example.org/abc"),
+    `${base}/v1/assets/serve?url=${encodeURIComponent("localmxc://example.org/abc")}`,
+  );
+  assert.equal(
+    buildBeeperAssetUrl(base, "/Users/me/Library/avatar.png"),
+    `${base}/v1/assets/serve?url=${encodeURIComponent("file:///Users/me/Library/avatar.png")}`,
+  );
+  assert.equal(
+    buildBeeperAssetUrl(`${base}/v1`, "file:///tmp/a.png"),
+    `${base}/v1/assets/serve?url=${encodeURIComponent("file:///tmp/a.png")}`,
+  );
+  assert.equal(
+    buildBeeperAssetUrl(base, "https://cdn.example.com/a.png"),
+    "https://cdn.example.com/a.png",
+  );
+  assert.equal(buildBeeperAssetUrl(base, ""), "");
 });
