@@ -34,20 +34,21 @@ import {
   TextContainerUpgrade,
 } from "@evenrealities/even_hub_sdk";
 import {
+  getGreenPhotoPng,
   getImageAvatarPng,
   getPlatformAvatarPng,
-  pngDataUrlToBytes,
 } from "./platformImages";
 import {
   auditPage,
   buildInboxPage,
   buildThreadPage,
   getPlatformTag,
+  stripUnsupportedChars,
   type InboxModel,
   type PageSpec,
   type ThreadModel,
 } from "./inboxLayout";
-import { PageSender } from "./pageRenderer";
+import { PageSender, type PageImageRequest } from "./pageRenderer";
 import { describeChatPreview } from "../utils/chatPreview";
 import {
   buildBeeperAssetUrl,
@@ -207,22 +208,6 @@ async function saveState(state: SavedState): Promise<void> {
   } catch (e) {
     console.warn("[GlassesUI] Failed to save state:", e);
   }
-}
-
-// Strip emoji and other unsupported Unicode characters for glasses display
-// Glasses only support basic Latin, numbers, punctuation, and common symbols
-function stripUnsupportedChars(text: string): string {
-  // Remove emoji (U+1F000 to U+1FFFF range)
-  // Also remove other symbols like playing cards, misc symbols, dingbats beyond what we use
-  return text
-    .replace(/[\u{1F300}-\u{1F9FF}]/gu, "[emoji]") // Misc symbols and emoji
-    .replace(/[\u{1FA00}-\u{1FAFF}]/gu, "[emoji]") // Symbols and Pictographs Extended-A (includes U+1FAF0 Love-You gesture)
-    .replace(/[\u{2600}-\u{26FF}]/gu, "") // Misc symbols
-    .replace(/[\u{2700}-\u{27BF}]/gu, "") // Dingbats
-    .replace(/[\u{1F000}-\u{1F02F}]/gu, "") // Mahjong tiles
-    .replace(/[\u{1F0A0}-\u{1F0FF}]/gu, "") // Playing cards
-    .replace(/[\u{1F680}-\u{1F6FF}]/gu, "") // Transport and map symbols
-    .replace(/[\u{1F700}-\u{1F77F}]/gu, ""); // Alchemical symbols
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -402,38 +387,92 @@ function getAttachmentImageUrl(
   return rawUrl ? buildBeeperAssetUrl(baseUrl, rawUrl) : null;
 }
 
-function getMessageImageUrl(
+/** Media descriptor: what to draw and which label to use as a fallback. */
+export interface MessageMedia {
+  url: string;
+  kind: "photo" | "video";
+}
+
+function isVideoAttachment(
+  msg: BeeperMessage,
+  attachment: MessageAttachmentRecord,
+): boolean {
+  const messageType = String(msg.type || "").toUpperCase();
+  const attachmentType = getAttachmentString(attachment, "type")?.toUpperCase();
+  const mimeType = getAttachmentString(attachment, "mimeType")?.toLowerCase();
+  const filename = getAttachmentString(attachment, "filename")?.toLowerCase();
+
+  return (
+    messageType === "VIDEO" ||
+    attachmentType === "VIDEO" ||
+    !!mimeType?.startsWith("video/") ||
+    !!filename?.match(/\.(mp4|mov|m4v|webm|mkv)$/)
+  );
+}
+
+/**
+ * Best picture for a message.
+ *
+ * Photos use their own source; GIFs and videos expose a still frame
+ * (`posterImg` for videos, the animated source for GIFs, decoded to its first
+ * frame by the canvas), so the thread can always show something.
+ */
+export function getMessageMedia(
   msg: BeeperMessage,
   baseUrl?: string,
-): string | null {
+): MessageMedia | null {
   const attachments = msg.attachments as MessageAttachmentRecord[] | undefined;
   if (!attachments?.length) {
     return null;
   }
 
   const normalizedBaseUrl = normalizeBeeperBaseUrl(baseUrl);
+
   for (const attachment of attachments) {
+    if (isVideoAttachment(msg, attachment)) {
+      const poster =
+        getAttachmentString(attachment, "posterImg") ||
+        getAttachmentString(attachment, "posterImgURL") ||
+        getAttachmentString(attachment, "thumbnailUrl");
+      const still =
+        poster ||
+        getAttachmentString(attachment, "srcURL") ||
+        getAttachmentString(attachment, "url");
+      if (still) {
+        return {
+          url: buildBeeperAssetUrl(normalizedBaseUrl, still),
+          kind: "video",
+        };
+      }
+      continue;
+    }
+
     if (!isImageAttachment(msg, attachment)) {
       continue;
     }
 
-    const imageUrl = getAttachmentImageUrl(attachment, normalizedBaseUrl);
+    const imageUrl =
+      getAttachmentImageUrl(attachment, normalizedBaseUrl) ||
+      getAttachmentString(attachment, "srcURL") ||
+      getAttachmentString(attachment, "url");
     if (imageUrl) {
-      return imageUrl;
+      return {
+        url: imageUrl.startsWith("http") || imageUrl.startsWith("data:")
+          ? imageUrl
+          : buildBeeperAssetUrl(normalizedBaseUrl, imageUrl),
+        kind: "photo",
+      };
     }
   }
 
   return null;
 }
 
-async function loadImageElement(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`Failed to load image: ${url}`));
-    img.src = url;
-  });
+function getMessageImageUrl(
+  msg: BeeperMessage,
+  baseUrl?: string,
+): string | null {
+  return getMessageMedia(msg, baseUrl)?.url ?? null;
 }
 
 async function loadMessageMediaImageBytes(url: string): Promise<Uint8Array> {
@@ -447,34 +486,20 @@ async function loadMessageMediaImageBytes(url: string): Promise<Uint8Array> {
   }
 
   try {
-    const source = await loadBeeperImageObjectUrl(url, currentBeeperToken, currentBeeperBaseUrl);
-    const img = await loadImageElement(source);
-    if (!img.naturalWidth || !img.naturalHeight) {
-      throw new Error("Image decoded without dimensions");
-    }
-
-    const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Could not get canvas context");
-    }
-
-    canvas.width = MESSAGE_MEDIA_IMAGE_WIDTH;
-    canvas.height = MESSAGE_MEDIA_IMAGE_HEIGHT;
-    ctx.fillStyle = "#000000";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    const scale = Math.min(
-      canvas.width / img.naturalWidth,
-      canvas.height / img.naturalHeight,
+    const source = await loadBeeperImageObjectUrl(
+      url,
+      currentBeeperToken,
+      currentBeeperBaseUrl,
     );
-    const drawWidth = Math.max(1, Math.round(img.naturalWidth * scale));
-    const drawHeight = Math.max(1, Math.round(img.naturalHeight * scale));
-    const drawX = Math.floor((canvas.width - drawWidth) / 2);
-    const drawY = Math.floor((canvas.height - drawHeight) / 2);
-
-    ctx.drawImage(img, drawX, drawY, drawWidth, drawHeight);
-    const bytes = new Uint8Array(pngDataUrlToBytes(canvas.toDataURL("image/png")));
+    // Same green-level conversion as the thread thumbnails, so the full-screen
+    // view matches the conversation instead of showing a grey rectangle.
+    const bytes = new Uint8Array(
+      await getGreenPhotoPng(
+        source,
+        MESSAGE_MEDIA_IMAGE_WIDTH,
+        MESSAGE_MEDIA_IMAGE_HEIGHT,
+      ),
+    );
     messageMediaImageCache.set(url, bytes);
     return bytes;
   } catch (e) {
@@ -2471,33 +2496,47 @@ export function GlassesUI({
 
   const toThreadModels = useCallback(
     (messages: BeeperMessage[], baseUrl?: string): ThreadModel[] =>
-      messages.map((message) => ({
-        id: message.id,
-        senderName: message.senderName,
-        senderID: message.senderID,
-        timestamp: message.timestamp,
-        text: buildThreadBody(message),
-        isSender: message.isSender,
-        hasImage: Boolean(getMessageImageUrl(message, baseUrl)),
-      })),
+      messages.map((message) => {
+        const media = getMessageMedia(message, baseUrl);
+        return {
+          id: message.id,
+          senderName: message.senderName,
+          senderID: message.senderID,
+          timestamp: message.timestamp,
+          text: buildThreadBody(message),
+          isSender: message.isSender,
+          hasImage: Boolean(media),
+          mediaUrl: media?.url ?? null,
+          mediaKind: media?.kind ?? "placeholder",
+        };
+      }),
     [],
   );
 
   const loadAvatarBytes = useCallback(
-    async (key: string, fallbackKey?: string) => {
-      // Real Beeper avatars arrive as URLs; platform ids draw the disc.
-      if (/^(https?:|data:|blob:)/i.test(key)) {
+    async (request: PageImageRequest) => {
+      let key = request.key;
+      const isUrl = /^(https?:|data:|blob:)/i.test(key);
+
+      if (isUrl) {
         try {
-          const source = await loadBeeperImageObjectUrl(key, currentBeeperToken, currentBeeperBaseUrl);
-          const bytes = await getImageAvatarPng(source);
+          const source = await loadBeeperImageObjectUrl(
+            key,
+            currentBeeperToken,
+            currentBeeperBaseUrl,
+          );
+          // Photo thumbnails are converted to the green palette so the frame
+          // reads on the monochrome display; avatars stay circular discs.
+          const bytes =
+            request.role === "media"
+              ? await getGreenPhotoPng(source, request.width, request.height)
+              : await getImageAvatarPng(source);
           return new Uint8Array(bytes);
         } catch (e) {
-          console.warn(
-            "[GlassesUI] Beeper avatar unavailable, using platform disc:",
-            e,
-          );
-          if (!fallbackKey) return null;
-          key = fallbackKey;
+          console.warn("[GlassesUI] Image unavailable:", e);
+          if (request.role === "media") return null;
+          if (!request.fallbackKey) return null;
+          key = request.fallbackKey;
         }
       }
 
@@ -2611,6 +2650,9 @@ export function GlassesUI({
             loading: snapshot.isLoading,
             setupRequired: snapshot.setupRequired || snapshot.messageLoadFailed,
             pendingText: snapshot.voiceStatus,
+            withMedia: pageSenderRef.current
+              ? pageSenderRef.current.imagesEnabled
+              : true,
           });
         }
 
@@ -2628,6 +2670,9 @@ export function GlassesUI({
             messages: threadMessages,
             selectedIndex: snapshot.selectedMessageIndex,
             loading: snapshot.isLoading,
+            withMedia: pageSenderRef.current
+              ? pageSenderRef.current.imagesEnabled
+              : true,
           });
         }
 

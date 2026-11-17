@@ -83,6 +83,16 @@ const DEMO_THREAD: ThreadModel[] = [
   {
     id: "t3",
     senderName: "Alice",
+    timestamp: new Date(Date.now() - 90_000).toISOString(),
+    text: "",
+    isSender: false,
+    hasImage: true,
+    mediaUrl: "demo-photo",
+    mediaKind: "photo",
+  },
+  {
+    id: "t4",
+    senderName: "Alice",
     timestamp: new Date(Date.now() - 60_000).toISOString(),
     text: "Great! See you then",
     isSender: false,
@@ -122,6 +132,18 @@ function drawBoxes(ctx: CanvasRenderingContext2D, page: PageSpec) {
   }
 
   for (const image of page.images) {
+    if (image.role === "media") {
+      // Harness stand-in for the dithered green thumbnail.
+      ctx.fillStyle = "#123";
+      ctx.fillRect(image.x, image.y, image.width, image.height);
+      ctx.strokeStyle = "#2f5f2f";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(image.x + 0.5, image.y + 0.5, image.width - 1, image.height - 1);
+      ctx.fillStyle = "#5f9e5f";
+      ctx.font = '14px "Courier New", monospace';
+      ctx.fillText("[photo]", image.x + 8, image.y + 22);
+      continue;
+    }
     ctx.strokeStyle = "#6fdc6f";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -145,7 +167,13 @@ function drawBoxes(ctx: CanvasRenderingContext2D, page: PageSpec) {
 
 export function LensPreview({ mode }: { mode: "inbox" | "thread" | "reply" }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useState(() => {
+    // ?sel=N opens the harness on a specific row (handy for media checks).
+    const param = Number(
+      new URLSearchParams(window.location.search).get("sel") ?? 0,
+    );
+    return Number.isFinite(param) && param > 0 ? Math.floor(param) : 0;
+  });
 
   useEffect(() => {
     const canvas = canvasRef.current;

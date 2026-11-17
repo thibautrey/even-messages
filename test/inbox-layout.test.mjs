@@ -20,12 +20,15 @@ const {
   getPlatformTag,
   packThreadBubbles,
   fromFullwidth,
+  stripUnsupportedChars,
   GLASSES_WIDTH,
   INBOX_CARD_COUNT,
   MAX_PAGE_CONTAINERS,
   MAX_PAGE_IMAGE_CONTAINERS,
   MAX_PAGE_TEXT_CONTAINERS,
   PAGE_COLUMNS,
+  THREAD_MEDIA_HEIGHT,
+  THREAD_MEDIA_WIDTH,
   THREAD_BUBBLE_MAX_LINES,
   truncateName,
 } = layout;
@@ -564,4 +567,176 @@ test("bubble width follows the longest line and stays within limits", () => {
   );
   assert.ok(bubbles[1].width >= bubbles[0].width);
   assert.ok(bubbles[1].width <= 496);
+});
+const photoMessage = (overrides = {}) =>
+  message({
+    text: "",
+    hasImage: true,
+    mediaUrl: "http://localhost:23373/v1/assets/serve?url=x",
+    mediaKind: "photo",
+    ...overrides,
+  });
+
+test("a photo message draws a thumbnail inside its bubble", () => {
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages: [photoMessage()],
+    selectedIndex: 0,
+  });
+
+  assert.equal(page.images.length, 1);
+  const image = page.images[0];
+  assert.equal(image.role, "media");
+  assert.equal(image.height, THREAD_MEDIA_HEIGHT);
+  assert.ok(image.width > 0);
+
+  const bubble = page.texts.find((text) =>
+    text.name.startsWith("thread-bubble"),
+  );
+  // The picture sits inside the bubble, under its header line.
+  assert.ok(image.x >= bubble.x);
+  assert.ok(image.x + image.width <= bubble.x + bubble.width);
+  assert.ok(image.y >= bubble.y);
+  assert.ok(image.y + image.height <= bubble.y + bubble.height);
+  assert.deepEqual(auditPage(page).issues, []);
+});
+
+test("a video message shows a still frame instead of a label", () => {
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages: [photoMessage({ mediaKind: "video" })],
+    selectedIndex: 0,
+  });
+  assert.equal(page.images.length, 1);
+  assert.equal(page.images[0].role, "media");
+});
+
+test("media placeholders stay textual when no frame is available", () => {
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages: [
+      photoMessage({ mediaUrl: null, mediaKind: "placeholder", text: "file" }),
+    ],
+    selectedIndex: 0,
+  });
+  assert.equal(page.images.length, 0);
+  assert.deepEqual(auditPage(page).issues, []);
+});
+
+test("media thumbnails respect the page image budget", () => {
+  const messages = Array.from({ length: 12 }, (_, index) =>
+    photoMessage({ id: `m${index}`, mediaUrl: `u${index}` }),
+  );
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages,
+    selectedIndex: 11,
+  });
+  assert.ok(page.images.length <= MAX_PAGE_IMAGE_CONTAINERS);
+  assert.deepEqual(auditPage(page).issues, []);
+});
+
+test("withMedia=false falls back to text label and drops images", () => {
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages: [photoMessage()],
+    selectedIndex: 0,
+    withMedia: false,
+  });
+  assert.equal(page.images.length, 0);
+  const bubble = page.texts.find((text) =>
+    text.name.startsWith("thread-bubble"),
+  );
+  assert.match(fromFullwidth(bubble.content), /Photo|Video|\[Image\]/);
+  assert.deepEqual(auditPage(page).issues, []);
+});
+
+test("media bubbles stay inside the display and do not overlap", () => {
+  const messages = [
+    message({ id: "m1", text: "hello" }),
+    photoMessage({ id: "m2" }),
+    message({ id: "m3", text: "bye", isSender: true }),
+  ];
+  const page = buildThreadPage({
+    chatTitle: "Alice",
+    platformTag: "WA",
+    messages,
+    selectedIndex: 1,
+  });
+  const bubbles = page.texts.filter((text) =>
+    text.name.startsWith("thread-bubble"),
+  );
+  let previousBottom = 0;
+  for (const bubble of bubbles) {
+    assert.ok(bubble.y >= previousBottom);
+    previousBottom = bubble.y + bubble.height;
+  }
+  for (const image of page.images) {
+    assert.ok(image.x >= 0 && image.x + image.width <= GLASSES_WIDTH);
+    assert.ok(image.y + image.height <= 260);
+  }
+  assert.equal(page.images[0].width <= THREAD_MEDIA_WIDTH + 20, true);
+});
+test("emoji are replaced by geometric glyphs the glasses can draw", () => {
+  assert.equal(stripUnsupportedChars("\u{1F44D} ok"), "\u25B2 ok");
+  assert.equal(stripUnsupportedChars("\u{1F44D}\u{1F3FD} ok"), "\u25B2 ok");
+  assert.equal(stripUnsupportedChars("\u2764\uFE0F you"), "\u25C6 you");
+  assert.equal(stripUnsupportedChars("\u2705 done"), "\u25A0 done");
+  assert.equal(stripUnsupportedChars("\u274C no"), "\u00D7 no");
+  assert.equal(stripUnsupportedChars("\u26A0 careful"), "! careful");
+  assert.equal(stripUnsupportedChars("\u2753 why"), "? why");
+  assert.equal(stripUnsupportedChars("\u2B50 star"), "* star");
+  assert.equal(stripUnsupportedChars("\u{1F4CD} here"), "\u25C9 here");
+});
+
+test("unknown pictographs are dropped instead of drawn as boxes", () => {
+  const stripped = stripUnsupportedChars("party \u{1FAB6} time");
+  assert.ok(!/\u{1FAB6}/u.test(stripped), "unknown pictograph removed");
+  assert.equal(stripped, "party time");
+});
+
+test("no emoji or variation selector survives the conversion", () => {
+  const input = "caf\u00E9 \u2615\uFE0F \u{1F9CB} \u{1F1EB}\u{1F1F7} \u{1F3F3}\uFE0F\u200D\u{1F308}";
+  const output = stripUnsupportedChars(input);
+  assert.ok(
+    !/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}\u{200D}]/u.test(output),
+    `emoji survived: ${output}`,
+  );
+  assert.ok(output.includes("caf\u00E9"), "accented Latin stays intact");
+});
+
+test("typography is normalised for the monospaced display", () => {
+  assert.equal(stripUnsupportedChars("\u201Chi\u201D"), '"hi"');
+  assert.equal(stripUnsupportedChars("it\u2019s"), "it's");
+  assert.equal(stripUnsupportedChars("1\u20132"), "1-2");
+  assert.equal(stripUnsupportedChars("wait\u2026"), "wait...");
+  assert.equal(stripUnsupportedChars("a\u00A0b"), "a b");
+});
+
+test("removed emoji leave no double spaces or floating punctuation", () => {
+  assert.equal(stripUnsupportedChars("hi \u{1FAB6} there"), "hi there");
+  assert.equal(stripUnsupportedChars("done \u{1FAB6}!"), "done!");
+});
+
+test("thread bubbles only contain drawable characters", () => {
+  const messages = [
+    message({ id: "m1", text: "\u{1F44D} see you at 8\u2757" }),
+    message({ id: "m2", isSender: true, text: "\u{1F680} on my way" }),
+  ];
+  const page = buildThreadPage({
+    chatTitle: "Alice \u{1F600}",
+    platformTag: "WA",
+    messages,
+    selectedIndex: 0,
+  });
+  const all = page.texts.map((text) => fromFullwidth(text.content)).join("\n");
+  assert.ok(
+    !/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(all),
+    `emoji reached the page: ${all}`,
+  );
 });

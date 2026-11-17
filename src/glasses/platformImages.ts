@@ -459,6 +459,108 @@ function getAvatarTag(platformId: string): string {
 }
 
 const photoAvatarCache: Map<string, string> = new Map();
+const photoMediaCache: Map<string, string> = new Map();
+
+/**
+ * Brightness levels used for photo thumbnails.
+ *
+ * The G2 draws images with the same green palette as text; quantising to these
+ * five levels with an ordered dither keeps gradients readable instead of
+ * flattening the picture into grey mush.
+ */
+export const PHOTO_GREEN_LEVELS = [
+  { r: 0, g: 12, b: 0 }, // near-black: shadows and background
+  { r: 16, g: 52, b: 16 }, // deep green
+  { r: 32, g: 104, b: 32 }, // mid green
+  { r: 72, g: 176, b: 72 }, // bright green
+  { r: 150, g: 255, b: 150 }, // highlight
+] as const;
+
+/** 4x4 Bayer matrix normalised to 0..1 (ordered dithering kernel). */
+const BAYER_4 = [
+  [0, 8, 2, 10],
+  [12, 4, 14, 6],
+  [3, 11, 1, 9],
+  [15, 7, 13, 5],
+].map((row) => row.map((value) => (value + 0.5) / 16));
+
+/**
+ * Convert a decoded picture into a green-level thumbnail PNG.
+ *
+ * Images are letterboxed to `width`x`height` so aspect ratio is preserved, then
+ * every pixel is mapped onto PHOTO_GREEN_LEVELS through a Bayer kernel.
+ */
+export async function getGreenPhotoPng(
+  source: string,
+  width: number,
+  height: number,
+): Promise<number[]> {
+  const cacheKey = `photo-green-${source}-${width}x${height}`;
+  const cached = photoMediaCache.get(cacheKey);
+  if (cached) {
+    return pngDataUrlToBytes(cached);
+  }
+
+  const img = await loadImageSource(source);
+  if (!img.naturalWidth || !img.naturalHeight) {
+    throw new Error("Photo decoded without dimensions");
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Could not get canvas context");
+  }
+
+  // Letterbox onto black, keeping the whole frame visible.
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, width, height);
+  const scale = Math.min(width / img.naturalWidth, height / img.naturalHeight);
+  const drawWidth = Math.max(1, Math.round(img.naturalWidth * scale));
+  const drawHeight = Math.max(1, Math.round(img.naturalHeight * scale));
+  ctx.drawImage(
+    img,
+    Math.floor((width - drawWidth) / 2),
+    Math.floor((height - drawHeight) / 2),
+    drawWidth,
+    drawHeight,
+  );
+
+  const pixels = ctx.getImageData(0, 0, width, height);
+  const data = pixels.data;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const offset = (y * width + x) * 4;
+      // Perceptual luminance keeps skin tones and dark details legible.
+      const luma =
+        (0.2126 * data[offset] +
+          0.7152 * data[offset + 1] +
+          0.0722 * data[offset + 2]) /
+        255;
+      const dither = (BAYER_4[y % 4][x % 4] - 0.5) * (1 / PHOTO_GREEN_LEVELS.length);
+      const level = Math.max(
+        0,
+        Math.min(
+          PHOTO_GREEN_LEVELS.length - 1,
+          Math.round((luma + dither) * (PHOTO_GREEN_LEVELS.length - 1)),
+        ),
+      );
+      const color = PHOTO_GREEN_LEVELS[level];
+      data[offset] = color.r;
+      data[offset + 1] = color.g;
+      data[offset + 2] = color.b;
+      data[offset + 3] = 255;
+    }
+  }
+  ctx.putImageData(pixels, 0, 0);
+
+  const dataUrl = canvas.toDataURL("image/png");
+  photoMediaCache.set(cacheKey, dataUrl);
+  return pngDataUrlToBytes(dataUrl);
+}
+
 
 /** Load an image element from any browser-loadable source (blob or data URL). */
 export function loadImageSource(source: string): Promise<HTMLImageElement> {

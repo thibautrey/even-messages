@@ -70,6 +70,11 @@ export const THREAD_COLUMNS = 23;
 /** Horizontal pitch of one fullwidth glyph on the G2 at the default font. */
 export const CHAR_WIDTH = 21;
 
+/** Media thumbnails drawn inside the thread (first frame of GIF/video). */
+export const THREAD_MEDIA_HEIGHT = 78;
+export const THREAD_MEDIA_WIDTH = 300;
+const THREAD_MEDIA_ID_BASE = 80;
+
 export const MAX_PAGE_CONTAINERS = 12;
 export const MAX_PAGE_TEXT_CONTAINERS = 8;
 export const MAX_PAGE_IMAGE_CONTAINERS = 4;
@@ -107,6 +112,8 @@ export interface ImageBoxSpec {
   imageKey: string;
   /** Platform id drawn when the real avatar cannot be loaded. */
   fallbackKey?: string;
+  /** What the picture is for; decides how it is converted for the display. */
+  role?: "avatar" | "media";
 }
 
 export interface MenuItemSpec {
@@ -146,6 +153,10 @@ export interface ThreadModel {
   text?: string;
   isSender: boolean;
   hasImage?: boolean;
+  /** Image (or first video/GIF frame) to draw inside the bubble. */
+  mediaUrl?: string | null;
+  /** "photo" renders the frame, "placeholder" keeps a text label. */
+  mediaKind?: "photo" | "video" | "placeholder";
 }
 
 // ── Container ids (stable across rebuilds) ───────────────────────────
@@ -171,11 +182,16 @@ export const inboxAvatarContainerName = (index: number) =>
   `inbox-avatar-${index}`;
 
 const BUBBLE_ID_BASE = 60;
+const MEDIA_ID_BASE = THREAD_MEDIA_ID_BASE;
 
 export const threadBubbleContainerId = (index: number) =>
   BUBBLE_ID_BASE + index;
 export const threadBubbleContainerName = (index: number) =>
   `thread-bubble-${index}`;
+export const threadMediaContainerId = (index: number) =>
+  MEDIA_ID_BASE + index;
+export const threadMediaContainerName = (index: number) =>
+  `thread-media-${index}`;
 
 // ── Text helpers ─────────────────────────────────────────────────────
 
@@ -196,21 +212,108 @@ export function fromFullwidth(str: string): string {
   );
 }
 
-/** Strip emoji/pictographs the firmware cannot render. */
+/**
+ * Emoji stand-ins for the G2.
+ *
+ * The firmware renders a monospaced fullwidth ASCII font plus geometric
+ * shapes (U+25A0-U+25FF, already used for the selection marker and the
+ * scroll arrows). Emoji ranges do not render at all, so each family is
+ * translated to the closest shape from that proven set — or dropped when
+ * nothing meaningful exists.
+ */
+const GLASSES_EMOJI_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
+  // Hearts / affection.
+  [/[\u{2764}\u{1F493}-\u{1F49F}\u{1F5A4}\u{1F9E1}\u{1F970}]/gu, "\u25C6"],
+  // Smiling, laughing, winking.
+  [/[\u{1F600}-\u{1F60A}\u{1F642}\u{1F917}\u{1F923}\u{1F929}\u{1F92A}\u{1F973}\u{263A}\u{2639}]/gu, "\u25E1"],
+  // Sad, crying, worried.
+  [/[\u{1F614}\u{1F61E}\u{1F622}\u{1F62D}\u{1F970}\u{1F972}\u{1F97A}\u{1F62B}]/gu, "\u25E0"],
+  // Thumbs and approval.
+  [/[\u{1F44D}\u{1F64C}\u{1F44F}\u{270A}]/gu, "\u25B2"],
+  [/[\u{1F44E}\u{1F44A}]/gu, "\u25BC"],
+  // Valid / invalid.
+  [/[\u{2705}\u{2714}\u{2611}\u{1F197}]/gu, "\u25A0"],
+  [/[\u{274C}\u{2716}\u{2718}\u{1F6AB}]/gu, "\u00D7"],
+  // Attention and questions.
+  [/[\u{26A0}\u{2757}\u{2755}\u{203C}\u{2049}]/gu, "!"],
+  [/[\u{2753}\u{2754}]/gu, "?"],
+  // Stars, sparkles, celebrations.
+  [/[\u{2B50}\u{1F31F}\u{1F4AB}\u{2728}\u{1F389}\u{1F38A}\u{1F387}]/gu, "*"],
+  // Fire / hot.
+  [/[\u{1F525}\u{1F4A5}]/gu, "\u25B2"],
+  // Clocks and time.
+  [/[\u{231A}\u{23F0}-\u{23F3}\u{1F550}-\u{1F567}]/gu, "\u25CB"],
+  // Pins and locations.
+  [/[\u{1F4CD}\u{1F4CC}\u{1F3AF}]/gu, "\u25C9"],
+  // Media and files.
+  [/[\u{1F3B5}\u{1F3B6}\u{1F3A7}\u{1F50A}\u{1F508}]/gu, "~"],
+  [/[\u{1F4F7}\u{1F4F8}\u{1F3A5}\u{1F39E}]/gu, "\u25A3"],
+  [/[\u{1F4C4}\u{1F4C1}\u{1F4CE}\u{1F5C2}]/gu, "\u25A1"],
+  // Money and charts.
+  [/[\u{1F4B0}\u{1F4B5}\u{1F4B8}\u{1F4B3}]/gu, "$"],
+  [/[\u{1F4C8}\u{1F4C9}\u{1F4CA}]/gu, "\u25E7"],
+  // Arrows (plain and emoji variants), mapped to ASCII so they always draw.
+  [/[\u2190\u21E0\u2B05\u{1F448}]/gu, "<"],
+  [/[\u2192\u21E2\u27A1\u{1F449}]/gu, ">"],
+  [/[\u2191\u21E1\u2B06\u{1F446}]/gu, "^"],
+  [/[\u2193\u21E3\u2B07\u{1F447}]/gu, "v"],
+  [/[\u2194\u2195\u2196\u2197\u2198\u2199]/gu, "+"],
+  // Bullets and separators.
+  [/[\u2022\u2023\u2043\u25AA\u25AB]/gu, "-"],
+  // Common punctuation that renders badly.
+  [/[\u2018\u2019\u201A\u2032]/gu, "'"],
+  [/[\u201C\u201D\u201E\u2033]/gu, '"'],
+  [/[\u2013\u2014\u2015\u2212]/gu, "-"],
+  [/[\u2026]/gu, "..."],
+  [/[\u00A0\u2007\u202F]/gu, " "],
+  [/[\u200B-\u200D\uFEFF]/gu, ""], // zero-width and joiners
+];
+
+/** Emoji/ZWJ selectors and modifiers that must never reach the display. */
+const GLASSES_UNSUPPORTED = /[\u{FE00}-\u{FE0F}\u{1F3FB}-\u{1F3FF}\u{20E3}\u{E0020}-\u{E007F}]/gu;
+
+const GLASSES_EMOJI_RANGES: readonly RegExp[] = [
+  /[\u{1F300}-\u{1F9FF}]/gu, // pictographs, emoticons, symbols
+  /[\u{1FA00}-\u{1FAFF}]/gu, // extended-A symbols
+  /[\u{2600}-\u{27BF}]/gu, // misc symbols and dingbats
+  /[\u{2B00}-\u{2BFF}]/gu, // additional arrows and shapes
+  /[\u{1F000}-\u{1F0FF}]/gu, // mahjong and playing cards
+  /[\u{1F100}-\u{1F1FF}]/gu, // enclosed alphanumerics and regional flags
+  /[\u{1F200}-\u{1F2FF}]/gu, // enclosed ideographic supplement
+  /[\u{1F680}-\u{1F6FF}]/gu, // transport and map symbols
+  /[\u{1F700}-\u{1F77F}]/gu, // alchemical symbols
+  /[\u{1F780}-\u{1F7FF}]/gu, // geometric shapes extended
+  /[\u{1F800}-\u{1F8FF}]/gu, // supplemental arrows-C
+  /[\u{1F900}-\u{1F9FF}]/gu, // supplemental symbols
+  /[\u{1FA70}-\u{1FAFF}]/gu, // symbols extended-A
+];
+
+/**
+ * Replace emoji with geometric stand-ins the G2 can draw.
+ *
+ * Unknown pictographs are removed rather than rendered as tofu boxes. The
+ * remaining text is also normalised (curly quotes, dashes, ellipses) so
+ * messages copied from phones stay readable in the monospaced font.
+ */
 export function stripUnsupportedChars(text: string): string {
-  return text
-    .replace(/[\u{1F300}-\u{1F9FF}]/gu, "")
-    .replace(/[\u{1FA00}-\u{1FAFF}]/gu, "")
-    .replace(/[\u{2600}-\u{26FF}]/gu, "")
-    .replace(/[\u{2700}-\u{27BF}]/gu, "")
-    .replace(/[\u{1F000}-\u{1F02F}]/gu, "")
-    .replace(/[\u{1F0A0}-\u{1F0FF}]/gu, "")
-    .replace(/[\u{1F680}-\u{1F6FF}]/gu, "")
-    .replace(/[\u{1F700}-\u{1F77F}]/gu, "");
+  let result = text;
+  for (const [pattern, replacement] of GLASSES_EMOJI_REPLACEMENTS) {
+    result = result.replace(pattern, replacement);
+  }
+  result = result.replace(GLASSES_UNSUPPORTED, "");
+  for (const range of GLASSES_EMOJI_RANGES) {
+    result = result.replace(range, "");
+  }
+  // Tidy the gaps left by removed pictographs without eating intended spacing.
+  return result
+    .replace(/ {2,}/g, " ")
+    .replace(/ +([.,!?:;])/g, "$1")
+    .trim();
 }
 
 function clip(text: string, max: number): string {
   if (max <= 0) return "";
+  text = stripUnsupportedChars(text);
   if (text.length <= max) return text;
   if (max <= 1) return text.slice(0, max);
   return `${text.slice(0, max - 1)}~`;
@@ -218,7 +321,9 @@ function clip(text: string, max: number): string {
 
 /** Truncate "First Last" to "First L" when needed. */
 export function truncateName(text: string, max: number): string {
-  if (text.length <= max) return text;
+  const clean = stripUnsupportedChars(text);
+  if (clean.length <= max) return clean;
+  text = clean;
   const words = text.split(" ").filter(Boolean);
   if (words.length <= 1) return clip(text, max);
   const shortened = `${words[0]} ${words[1][0]}`;
@@ -252,6 +357,8 @@ export function alignRow(
   right: string,
   columns: number,
 ): string {
+  left = stripUnsupportedChars(left);
+  right = stripUnsupportedChars(right);
   if (!right) return clip(left, columns);
   const rightText = clip(right, Math.max(1, Math.floor(columns / 2)));
   const leftMax = Math.max(1, columns - rightText.length - 1);
@@ -333,7 +440,9 @@ export function getPlatformTag(accountId: string): string {
 
 export function buildEmptyPreview(model: InboxModel): string {
   if (model.previewText && model.previewText.trim()) {
-    return model.previewText.replace(/\s+/g, " ").trim();
+    return stripUnsupportedChars(model.previewText)
+      .replace(/\s+/g, " ")
+      .trim();
   }
   return "No messages yet";
 }
@@ -607,6 +716,8 @@ export interface BubbleSpec {
   content: string;
   isSender: boolean;
   selected: boolean;
+  /** Picture area inside the bubble, when the message has one. */
+  media?: { x: number; y: number; width: number; height: number };
 }
 
 /** True when the bubble above is from the same speaker (grouped run). */
@@ -627,18 +738,30 @@ function isSameSpeaker(previous: ThreadModel | undefined, current: ThreadModel):
  * - the clock is right-aligned on the name line, or on the last body line when
  *   no name is drawn, instead of taking a full line of its own.
  */
+/** True when this message draws a picture inside its bubble. */
+export function hasBubblePhoto(msg: ThreadModel): boolean {
+  return Boolean(msg.mediaUrl) && msg.mediaKind !== "placeholder";
+}
+
 export function buildBubbleLines(
   messages: ThreadModel[],
   index: number,
   selectedRendered: boolean,
   columns: number = THREAD_COLUMNS,
   maxBodyLines: number = THREAD_BUBBLE_MAX_LINES,
+  withMedia: boolean = true,
 ): string[] {
   const msg = messages[index];
   const marker = selectedRendered ? "\u25B8 " : "";
   const showName = !msg.isSender && !isSameSpeaker(messages[index - 1], msg);
   const name = truncateName(msg.senderName || msg.senderID || "Unknown", 12);
   const time = formatClockTime(msg.timestamp);
+
+  // A picture replaces the body text: the frame is drawn under this header.
+  if (hasBubblePhoto(msg) && withMedia) {
+    return [alignRow(`${marker}${showName ? name : ""}`.trimEnd(), time, columns)];
+  }
+
   const body = wrapColumns(
     stripUnsupportedChars(msg.text || (msg.hasImage ? "[Image]" : "")),
     columns,
@@ -677,6 +800,7 @@ export function packThreadBubbles(
   selectedIndex: number,
   areaHeight: number = THREAD_AREA_H,
   columns: number = THREAD_COLUMNS,
+  withMedia: boolean = true,
 ): { bubbles: BubbleSpec[]; hasMoreAbove: boolean; hasMoreBelow: boolean } {
   if (messages.length === 0) {
     return { bubbles: [], hasMoreAbove: false, hasMoreBelow: false };
@@ -687,15 +811,27 @@ export function packThreadBubbles(
   // One measurement used by both the packing decision and the rendering, so a
   // packed bubble can never end up taller than the space reserved for it.
   const measure = (index: number, isSelected: boolean) => {
-    const content = buildBubbleLines(messages, index, isSelected, columns);
+    const content = buildBubbleLines(
+      messages,
+      index,
+      isSelected,
+      columns,
+      THREAD_BUBBLE_MAX_LINES,
+      withMedia,
+    );
+    const mediaHeight =
+      withMedia && hasBubblePhoto(messages[index]) ? THREAD_MEDIA_HEIGHT : 0;
     const height = Math.min(
       areaHeight,
       Math.max(
         MIN_CONTAINER_SIZE,
-        content.length * LINE_HEIGHT + THREAD_BUBBLE_PAD * 2 + 2,
+        content.length * LINE_HEIGHT +
+          mediaHeight +
+          THREAD_BUBBLE_PAD * 2 +
+          2,
       ),
     );
-    return { lines: content.length, height, content };
+    return { lines: content.length, height, content, mediaHeight };
   };
 
   const heightOf = (index: number) => measure(index, false).height + THREAD_BUBBLE_GAP;
@@ -727,6 +863,7 @@ export function packThreadBubbles(
 
   const bubbles: BubbleSpec[] = [];
   let cursor = THREAD_AREA_Y;
+  let mediaSlots = 0;
   for (let index = start; index <= end; index += 1) {
     const msg = messages[index];
     const isSender = msg.isSender;
@@ -737,13 +874,32 @@ export function packThreadBubbles(
     const contentLines = measured.content;
     const height = measured.height;
     const longest = Math.max(...contentLines.map((line) => line.length));
+    const textWidth = longest * CHAR_WIDTH + THREAD_BUBBLE_PAD * 2 + 6;
     const width = Math.min(
       THREAD_BUBBLE_MAX_W,
       Math.max(
         THREAD_BUBBLE_MIN_W,
-        longest * CHAR_WIDTH + THREAD_BUBBLE_PAD * 2 + 6,
+        measured.mediaHeight > 0 ? THREAD_MEDIA_WIDTH : textWidth,
       ),
     );
+
+    // Picture area: capped by the page's image budget so a long run of media
+    // messages can never exceed the container limits.
+    let media: BubbleSpec["media"];
+    if (measured.mediaHeight > 0 && mediaSlots < MAX_PAGE_IMAGE_CONTAINERS) {
+      mediaSlots += 1;
+      media = {
+        x: isSender
+          ? GLASSES_WIDTH - width - THREAD_LEFT_X + THREAD_BUBBLE_PAD + 2
+          : THREAD_LEFT_X + THREAD_BUBBLE_PAD + 2,
+        y: cursor + contentLines.length * LINE_HEIGHT + THREAD_BUBBLE_PAD,
+        width: Math.max(MIN_CONTAINER_SIZE, width - THREAD_BUBBLE_PAD * 2 - 4),
+        height: THREAD_MEDIA_HEIGHT,
+      };
+    } else if (measured.mediaHeight > 0) {
+      // Over budget: fall back to the text placeholder.
+      contentLines.push(`[${msg.mediaKind === "video" ? "Video" : "Photo"}]`);
+    }
 
     bubbles.push({
       messageIndex: index,
@@ -755,6 +911,7 @@ export function packThreadBubbles(
       content: toFullwidth(contentLines.join("\n")),
       isSender,
       selected: selectedBubble,
+      media,
     });
     cursor += height + THREAD_BUBBLE_GAP;
   }
@@ -775,6 +932,11 @@ export interface ThreadPageOptions {
   setupRequired?: boolean;
   loadFailed?: boolean;
   pendingText?: string | null;
+  /**
+   * False when the device refused image containers: bubbles then show a
+   * "[Photo]"/"[Video]" line instead of an empty rectangle.
+   */
+  withMedia?: boolean;
 }
 
 export function buildThreadPage(options: ThreadPageOptions): PageSpec {
@@ -829,6 +991,9 @@ export function buildThreadPage(options: ThreadPageOptions): PageSpec {
     const packed = packThreadBubbles(
       options.messages,
       options.selectedIndex,
+      THREAD_AREA_H,
+      THREAD_COLUMNS,
+      options.withMedia !== false,
     );
     if (packed.hasMoreAbove) footerHints.push("\u25B2");
     if (packed.hasMoreBelow) footerHints.push("\u25BC");
@@ -850,6 +1015,21 @@ export function buildThreadPage(options: ThreadPageOptions): PageSpec {
         brightness: bubble.selected ? 4 : 2,
         capture: false,
       });
+
+      const message = options.messages[bubble.messageIndex];
+      if (bubble.media && message?.mediaUrl) {
+        images.push({
+          kind: "image",
+          id: threadMediaContainerId(index),
+          name: threadMediaContainerName(index),
+          x: bubble.media.x,
+          y: bubble.media.y,
+          width: bubble.media.width,
+          height: bubble.media.height,
+          imageKey: message.mediaUrl,
+          role: "media",
+        });
+      }
     });
   }
 

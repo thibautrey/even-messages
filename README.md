@@ -147,8 +147,21 @@ platform tag (`WA`, `TG`, `DC`, `SI`, …), relative time (`now`, `2m`, `1h`,
 Click:reply  2x:back
 ```
 
-**Thread bubble:** sender plus `HH:MM`, wrapped body limited to two lines,
+**Thread bubble:** sender plus `HH:MM`, wrapped body limited to three lines,
 bordered box. Tapping a bubble opens the reply screen for that message.
+
+**Emoji:** the firmware has no emoji font. Each family is mapped to a
+geometric shape it can draw (`👍 → ▲`, `❤ → ◆`, `✅ → ■`, `❌ → ×`,
+`⚠ → !`…), punctuation that renders badly is normalised (`… → ...`,
+curly quotes → straight), and any pictograph without a sensible stand-in is
+dropped rather than shown as a tofu box.
+
+**Media in the thread:** photos are scaled into the bubble as a dithered
+green thumbnail (five brightness levels + Bayer kernel, so gradients survive
+the monochrome display). Videos use their poster frame and GIFs their first
+decoded frame; when no frame can be decoded the bubble falls back to a
+`[Photo]` / `[Video]` line. At most four thumbnails are drawn per page, the
+firmware image-container limit.
 
 ---
 
