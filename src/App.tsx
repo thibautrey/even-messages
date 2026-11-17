@@ -8,16 +8,16 @@ import {
   BeeperChat,
   findBeeperDesktop,
   getApiConfig,
-  getSpeechApiConfig,
+  getSpeechSettings,
   updateApiConfig,
-  updateSpeechApiConfig,
+  updateSpeechSettings,
   clearApiConfig,
   saveLastOpenedState,
   getLastOpenedState,
   clearLastOpenedState,
   getDisclaimerAcknowledgedCount,
   acknowledgeDisclaimer,
-  type SpeechApiConfig,
+  type SpeechSettings,
 } from './services'
 
 /**
@@ -41,7 +41,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false)
 
   const [apiConfig, setApiConfig] = useState<{ baseUrl: string; token: string } | null>(null)
-  const [speechConfig, setSpeechConfig] = useState<SpeechApiConfig | null>(null)
+  const [speechSettings, setSpeechSettings] = useState<SpeechSettings | null>(null)
 
   // Disclaimer state
   const [showDisclaimer, setShowDisclaimer] = useState(false)
@@ -132,12 +132,10 @@ export default function App() {
           console.log('[App] No token found, staying in unauthenticated state')
         }
 
-        console.log('[App] Loading speech config...')
-        const savedSpeechConfig = await getSpeechApiConfig()
-        console.log('[App] Speech config loaded:', savedSpeechConfig ? 'found' : 'not found')
-        if (savedSpeechConfig) {
-          setSpeechConfig(savedSpeechConfig)
-        }
+        console.log('[App] Loading speech settings...')
+        const savedSpeechSettings = await getSpeechSettings()
+        console.log('[App] Speech settings loaded:', savedSpeechSettings.engine)
+        setSpeechSettings(savedSpeechSettings)
       } catch (err) {
         console.error('[App] Failed to load config:', err)
       } finally {
@@ -221,18 +219,11 @@ export default function App() {
     }
   }, [clearFailedBeeperConnection, connectWithDiscoveryFallback])
 
-  const handleSaveSpeechSettings = useCallback(async (baseUrl: string, token: string, model: string) => {
-    console.log('[App] Saving speech settings...')
-    const nextConfig = {
-      baseUrl: baseUrl.trim(),
-      token: token.trim(),
-      model: model.trim(),
-    }
-
-    await updateSpeechApiConfig(nextConfig.baseUrl, nextConfig.token, nextConfig.model)
+  const handleSaveSpeechSettings = useCallback(async (next: SpeechSettings) => {
+    console.log('[App] Saving speech settings:', next.engine)
+    const saved = await updateSpeechSettings(next)
     console.log('[App] Speech settings saved successfully')
-    setSpeechConfig(nextConfig)
-    setShowSettings(false)
+    setSpeechSettings(saved)
   }, [])
 
   const handleLogout = useCallback(async () => {
@@ -308,7 +299,7 @@ export default function App() {
       )}
 
       {/* Glasses UI - renders nothing but controls the glasses display */}
-      <GlassesUI beeperConfig={apiConfig} speechConfig={speechConfig} />
+      <GlassesUI beeperConfig={apiConfig} speechSettings={speechSettings ?? undefined} />
       
       {/* Web/Dev Mode UI */}
       <DevModeUI
@@ -324,7 +315,7 @@ export default function App() {
         showSettings={showSettings}
         isSettingsDefaultOpen={!isAuthenticated && !isLoading}
         apiConfig={apiConfig}
-        speechConfig={speechConfig}
+        speechSettings={speechSettings}
         onLogout={handleLogout}
         onOpenSettings={() => setShowSettings(true)}
         onCloseSettings={() => setShowSettings(false)}

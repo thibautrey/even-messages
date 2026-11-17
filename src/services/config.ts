@@ -6,10 +6,17 @@
  */
 
 import { waitForEvenAppBridge, type EvenAppBridge } from '@evenrealities/even_hub_sdk'
+import type { SpeechSettings } from './speech/types'
+
+export type SpeechEngineSetting = 'local' | 'remote'
+export type SpeechLanguageSetting = 'fr' | 'en' | 'auto'
 
 export interface AppConfig {
   apiBaseUrl?: string
   apiToken?: string
+  speechEngine?: SpeechEngineSetting
+  speechLanguage?: SpeechLanguageSetting
+  speechMaxRecordingSeconds?: number
   speechApiBaseUrl?: string
   speechApiToken?: string
   speechApiModel?: string
@@ -239,6 +246,95 @@ export async function clearSpeechApiConfig(): Promise<void> {
   delete config.speechApiToken
   delete config.speechApiModel
   await saveConfig(config)
+}
+
+const DEFAULT_MAX_RECORDING_SECONDS = 45
+const MIN_MAX_RECORDING_SECONDS = 5
+const MAX_MAX_RECORDING_SECONDS = 120
+
+function normalizeMaxRecordingSeconds(value: unknown): number {
+  const numeric = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(numeric)) return DEFAULT_MAX_RECORDING_SECONDS
+  return Math.min(
+    MAX_MAX_RECORDING_SECONDS,
+    Math.max(MIN_MAX_RECORDING_SECONDS, Math.round(numeric)),
+  )
+}
+
+/**
+ * Resolve the effective speech settings.
+ *
+ * New installations default to on-device transcription. A configuration that
+ * already holds a complete remote provider is migrated to `remote` unless the
+ * user has explicitly chosen an engine, so existing setups keep working.
+ */
+export function resolveSpeechSettings(config: AppConfig): SpeechSettings {
+  const remoteConfigured = Boolean(
+    config.speechApiBaseUrl && config.speechApiToken && config.speechApiModel,
+  )
+  const engine: SpeechEngineSetting =
+    config.speechEngine === 'local' || config.speechEngine === 'remote'
+      ? config.speechEngine
+      : remoteConfigured
+        ? 'remote'
+        : 'local'
+  const language: SpeechLanguageSetting =
+    config.speechLanguage === 'en' ||
+    config.speechLanguage === 'auto' ||
+    config.speechLanguage === 'fr'
+      ? config.speechLanguage
+      : 'fr'
+
+  return {
+    engine,
+    language,
+    maxRecordingSeconds: normalizeMaxRecordingSeconds(
+      config.speechMaxRecordingSeconds,
+    ),
+    remote: remoteConfigured
+      ? {
+          baseUrl: config.speechApiBaseUrl || '',
+          token: config.speechApiToken || '',
+          model: config.speechApiModel || '',
+        }
+      : null,
+  }
+}
+
+export async function getSpeechSettings(): Promise<SpeechSettings> {
+  return resolveSpeechSettings(await getConfig())
+}
+
+export function getSpeechSettingsSync(): SpeechSettings {
+  return resolveSpeechSettings(getConfigSync())
+}
+
+export async function updateSpeechSettings(
+  patch: Partial<SpeechSettings>,
+): Promise<SpeechSettings> {
+  const config = await getConfig()
+  if (patch.engine === 'local' || patch.engine === 'remote') {
+    config.speechEngine = patch.engine
+  }
+  if (
+    patch.language === 'fr' ||
+    patch.language === 'en' ||
+    patch.language === 'auto'
+  ) {
+    config.speechLanguage = patch.language
+  }
+  if (typeof patch.maxRecordingSeconds === 'number') {
+    config.speechMaxRecordingSeconds = normalizeMaxRecordingSeconds(
+      patch.maxRecordingSeconds,
+    )
+  }
+  if (patch.remote) {
+    config.speechApiBaseUrl = patch.remote.baseUrl.trim()
+    config.speechApiToken = patch.remote.token.trim()
+    config.speechApiModel = patch.remote.model.trim()
+  }
+  await saveConfig(config)
+  return resolveSpeechSettings(config)
 }
 
 /**

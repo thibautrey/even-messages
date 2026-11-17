@@ -268,6 +268,108 @@ Headers:  Authorization: Bearer <token>
 
 ---
 
+## 🎙️ Voice replies (on-device)
+
+Message Lens transcribes voice replies locally in the Even App WebView.
+
+- **Engine:** [Transformers.js](https://github.com/huggingface/transformers.js) with
+  **Whisper Tiny multilingual** (`Xenova/whisper-tiny`, revision
+  `5332fcc35e32a33b86612b9a57a89be7906102b1`), ONNX Runtime Web (WASM), q8 weights.
+- **Model size:** 41.6 MB across 7 files, verified by SHA-256 on download.
+- **Runtime:** module Web Worker on the phone. WASM/SIMD is required; threads are used only
+  when `SharedArrayBuffer` and cross-origin isolation are both available. WebGPU is detected
+  but never required.
+- **Languages:** French (default), English, or automatic detection.
+- **Privacy:** audio is never uploaded or persisted. The engine blocks every non-local
+  request after initialization; only the initial model download uses the network.
+- **Legacy provider:** an existing OpenAI-compatible transcription configuration is kept and
+  automatically selected after upgrading. Switch back to Local in **Settings → Speech**.
+
+### Model preparation
+
+Nothing needs to be committed or built manually. On first use of **Voice**, the glasses show
+`Downloading model... 42%` while the 7 pinned files are fetched, size- and hash-checked, and
+stored in IndexedDB (Cache Storage is not durable across WebKit launches). Later launches reuse
+the stored weights; if iOS evicts them, the next recording reports `Model download needed` and
+clicking retries the download.
+
+The bundled ONNX Runtime WASM binary is part of the `.ehpk`; no CDN request is made at runtime.
+
+### On-device diagnostics
+
+**Settings → Speech** exposes the real measurements: worker boot, model load, first and latest
+transcription, processed audio duration and Real-Time Factor (`compute / audio`). It can run a
+bundled 5-second French sample twice and export the report as JSON.
+
+```json
+{
+  "schemaVersion": 1,
+  "createdAt": "2026-11-17T20:15:00.000Z",
+  "model": {
+    "id": "Xenova/whisper-tiny",
+    "revision": "5332fcc35e32a33b86612b9a57a89be7906102b1",
+    "label": "Whisper Tiny multilingual (q8)",
+    "dtype": "q8",
+    "totalBytes": 43622127,
+    "totalLabel": "41.6 MB"
+  },
+  "capabilities": {
+    "webAssembly": true,
+    "simd": true,
+    "threads": false,
+    "sharedArrayBuffer": true,
+    "crossOriginIsolated": false,
+    "worker": true,
+    "moduleWorker": true,
+    "webgpu": false,
+    "secureContext": true
+  },
+  "runtime": {
+    "backend": "wasm",
+    "threads": 1,
+    "simd": true,
+    "webgpuAvailable": false,
+    "sharedArrayBuffer": true,
+    "crossOriginIsolated": false
+  },
+  "cache": { "cached": true, "verifiedFiles": 7, "totalFiles": 7, "cachedBytes": 43622127 },
+  "timings": {
+    "workerBootMs": 435,
+    "modelDownloadMs": 18400,
+    "modelLoadMs": 411,
+    "firstTranscriptionMs": 1367,
+    "lastTranscriptionMs": 1301,
+    "lastAudioSeconds": 5.56,
+    "lastRealTimeFactor": 0.23,
+    "blockedExternalRequests": 0
+  },
+  "runs": [
+    { "label": "bundled-fr-1", "audioSeconds": 5.56, "computeMs": 1367, "realTimeFactor": 0.25, "empty": false },
+    { "label": "bundled-fr-2", "audioSeconds": 5.56, "computeMs": 1301, "realTimeFactor": 0.23, "empty": false }
+  ],
+  "errors": []
+}
+```
+
+These figures come from desktop Chromium; treat them as a smoke benchmark only. The numbers
+that matter are those exported from the iPhone WebView.
+
+### G2 validation protocol
+
+1. Install the `.ehpk` on the Even App (iPhone, iOS 18.7) with Beeper configured.
+2. Open **Settings → Speech**, keep **Local**, press **Download model**, then **Run 5 s French sample**.
+   The result line must show real text (no red error) and a plausible RTF.
+3. Export the JSON and confirm `cache.cached = true`, `runtime.backend = "wasm"`.
+4. With Wi-Fi and cellular data disabled, reopen the app and repeat the sample. It must
+   transcribe without any error; `timings.blockedExternalRequests` must be `0`.
+5. On glasses: open a message → **Voice** → speak → tap. The glasses must show
+   `Transcribing locally...` then the transcript with `Ready to send`; nothing is sent until
+   the explicit **Send** tap. Double-tap cancels without sending.
+
+Steps requiring a physical iPhone/G2 are not claimed as verified in this repository.
+
+---
+
 ## 🤝 Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
