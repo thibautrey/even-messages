@@ -337,11 +337,14 @@ function normalizeChatPreview(raw: unknown): BeeperChatPreview | undefined {
   return Object.keys(preview).length > 0 ? preview : undefined
 }
 
-function normalizeChat(raw: unknown): BeeperChat | null {
+export function normalizeChat(raw: unknown): BeeperChat | null {
   if (!isRecord(raw)) return null
   const preview = normalizeChatPreview(raw.preview)
   const chat = raw as unknown as BeeperChat
-  return preview ? { ...chat, preview } : chat
+  if (preview) return { ...chat, preview }
+  // Drop an empty preview object so callers see a single "no preview" shape.
+  if ('preview' in chat) return { ...chat, preview: undefined }
+  return chat
 }
 
 /**

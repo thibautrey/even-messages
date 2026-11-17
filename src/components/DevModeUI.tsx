@@ -11,7 +11,9 @@ import {
   type SpeechApiConfig,
   type SpeechProviderModel,
 } from "../services";
-import { PlatformIcon } from "./PlatformIcon";
+import { PlatformIcon, normalizePlatform, PLATFORM_COLORS } from "./PlatformIcon";
+import { describeChatPreview } from "../utils/chatPreview";
+import { formatRelativeTime, getPlatformTag } from "../glasses/inboxLayout";
 import styles from "./DevModeUI.module.css";
 
 const TAILSCALE_SETUP_URL =
@@ -293,7 +295,7 @@ function formatTimestamp(date: Date): string {
 
 interface DevModeUIProps {
   isGlassesConnected: boolean;
-  currentView: "accounts" | "chats" | "messages";
+  currentView: "chats" | "messages";
   selectedChannel: string | null;
   selectedConversation: string | null;
   isAuthenticated?: boolean;
@@ -317,7 +319,7 @@ interface DevModeUIProps {
   onChannelSelect: (id: string) => void;
   onConversationSelect: (id: string) => void;
   onBack: () => void;
-  onSendMessage: (content: string) => void;
+  onSendMessage: (content: string, replyToMessageID?: string) => void;
   // Expose scroll-to-bottom ref for parent to trigger
   scrollToBottomRef?: React.MutableRefObject<(() => void) | null>;
 }
@@ -345,15 +347,14 @@ export function DevModeUI({
   onBack,
   onSendMessage,
 }: DevModeUIProps) {
-  // Format chat for display
-  const formatChat = (chat: BeeperChat) => {
-    const unread = chat.unreadCount > 0 ? ` (${chat.unreadCount})` : "";
-    const title =
-      chat.title.length > 25 ? chat.title.slice(0, 25) + "..." : chat.title;
-    return { ...chat, displayName: `${title}${unread}` };
-  };
-
-  const displayedChats = chats.map(formatChat);
+  const displayedChats = chats;
+  const unreadMessages = chats.reduce(
+    (total, chat) => total + (chat.unreadCount > 0 ? chat.unreadCount : 0),
+    0,
+  );
+  const selectedChat = displayedChats.find(
+    (c) => c.id === selectedConversation,
+  );
   const configuredHostname = getHostnameFromBaseUrl(apiConfig?.baseUrl);
   const showTailscaleBanner =
     isAuthenticated &&
@@ -470,35 +471,20 @@ export function DevModeUI({
             {/* Navigation */}
             <nav className={styles.breadcrumb}>
               <button
-                onClick={() => onChannelSelect("")}
-                className={currentView === "accounts" ? styles.active : ""}
+                onClick={() => onConversationSelect("")}
+                className={
+                  currentView !== "messages" ? styles.active : undefined
+                }
               >
-                Accounts
+                Inbox
+                {unreadMessages > 0 && (
+                  <span className={styles.navBadge}>{unreadMessages}</span>
+                )}
               </button>
-              {selectedChannel && (
+              {selectedChat && (
                 <>
                   <span className={styles.separator}>/</span>
-                  <button
-                    onClick={() => onConversationSelect("")}
-                    className={currentView === "chats" ? styles.active : ""}
-                  >
-                    {selectedChannel === "all"
-                      ? "All Chats"
-                      : accounts.find((a) => a.accountID === selectedChannel)
-                          ?.user.fullName ||
-                        accounts.find((a) => a.accountID === selectedChannel)
-                          ?.user.username ||
-                        "Chats"}
-                  </button>
-                </>
-              )}
-              {selectedConversation && (
-                <>
-                  <span className={styles.separator}>/</span>
-                  <span className={styles.active}>
-                    {displayedChats.find((c) => c.id === selectedConversation)
-                      ?.title || "Chat"}
-                  </span>
+                  <span className={styles.active}>{selectedChat.title}</span>
                 </>
               )}
               <button className={styles.logoutButton} onClick={onLogout}>
@@ -523,95 +509,95 @@ export function DevModeUI({
               </div>
             )}
 
-            {/* Accounts View */}
-            {currentView === "accounts" && (
-              <div className={styles.list}>
-                <h2>Select an Account</h2>
-                <p className={styles.countInfo}>
-                  {accounts.length} connected accounts
-                </p>
-
-                {accounts.map((account) => (
+            {/* Inbox View */}
+            {currentView !== "messages" && (
+              <div className={styles.inbox}>
+                <div className={styles.chipRow}>
                   <button
-                    key={account.accountID}
-                    className={styles.listItem}
-                    onClick={() => onChannelSelect(account.accountID)}
+                    type="button"
+                    className={`${styles.chip} ${
+                      !selectedChannel || selectedChannel === "all"
+                        ? styles.chipActive
+                        : ""
+                    }`}
+                    onClick={() => onChannelSelect("all")}
                   >
-                    <PlatformIcon
-                      platformId={account.accountID}
-                      size={20}
-                      className={styles.icon}
-                    />
-                    <div className={styles.accountInfo}>
-                      <span className={styles.name}>
-                        {account.user.fullName ||
-                          account.user.username ||
-                          "Unknown"}
-                      </span>
-                      <span className={styles.accountId}>
-                        {account.user.username
-                          ? `@${account.user.username}`
-                          : account.accountID}
-                      </span>
-                    </div>
+                    All chats
+                    <span className={styles.chipCount}>{chats.length}</span>
                   </button>
-                ))}
-
-                <button
-                  className={`${styles.listItem} ${styles.allChats}`}
-                  onClick={() => onChannelSelect("all")}
-                >
-                  <PlatformIcon
-                    platformId="beeper"
-                    size={20}
-                    className={styles.icon}
-                  />
-                  <div className={styles.accountInfo}>
-                    <span className={styles.name}>All Chats</span>
-                    <span className={styles.accountId}>
-                      {chats.length} conversations
-                    </span>
-                  </div>
-                </button>
-              </div>
-            )}
-
-            {/* Chats View */}
-            {currentView === "chats" && (
-              <div className={styles.list}>
-                <button className={styles.backButton} onClick={onBack}>
-                  Back to Accounts
-                </button>
-                <h2>Conversations</h2>
-                <p className={styles.countInfo}>
-                  {displayedChats.length} chats
-                </p>
+                  {accounts.map((account) => {
+                    const label =
+                      account.user.fullName ||
+                      account.user.username ||
+                      account.accountID;
+                    const isActive = selectedChannel === account.accountID;
+                    return (
+                      <button
+                        key={account.accountID}
+                        type="button"
+                        className={`${styles.chip} ${
+                          isActive ? styles.chipActive : ""
+                        }`}
+                        onClick={() => onChannelSelect(account.accountID)}
+                      >
+                        <PlatformIcon
+                          platformId={account.accountID}
+                          size={14}
+                          color={isActive ? undefined : PLATFORM_COLORS[normalizePlatform(account.accountID)]}
+                        />
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
 
                 {displayedChats.length === 0 ? (
                   <p className={styles.emptyState}>No conversations found</p>
                 ) : (
-                  displayedChats.map((chat) => (
-                    <button
-                      key={chat.id}
-                      className={styles.listItem}
-                      onClick={() => onConversationSelect(chat.id)}
-                    >
-                      <PlatformIcon
-                        platformId={chat.accountID}
-                        size={20}
-                        className={styles.icon}
-                      />
-                      <div className={styles.convInfo}>
-                        <span className={styles.name}>{chat.title}</span>
-                        <span className={styles.preview}>
-                          {chat.participants.total} participants
+                  <div className={styles.inboxList}>
+                    {displayedChats.map((chat) => (
+                      <button
+                        key={chat.id}
+                        className={`${styles.inboxCard} ${
+                          chat.unreadCount > 0 ? styles.inboxCardUnread : ""
+                        }`}
+                        onClick={() => onConversationSelect(chat.id)}
+                      >
+                        <span
+                          className={styles.avatar}
+                          style={{
+                            borderColor: PLATFORM_COLORS[normalizePlatform(chat.accountID)],
+                          }}
+                        >
+                          <PlatformIcon
+                            platformId={chat.accountID}
+                            size={18}
+                          />
                         </span>
-                      </div>
-                      {chat.unreadCount > 0 && (
-                        <span className={styles.badge}>{chat.unreadCount}</span>
-                      )}
-                    </button>
-                  ))
+                        <span className={styles.inboxBody}>
+                          <span className={styles.inboxTopRow}>
+                            <span className={styles.inboxName}>
+                              {chat.title}
+                            </span>
+                            <span className={styles.inboxTag}>
+                              {getPlatformTag(chat.accountID)}
+                            </span>
+                            <span className={styles.inboxTime}>
+                              {formatRelativeTime(chat.lastActivity)}
+                            </span>
+                          </span>
+                          <span className={styles.inboxPreview}>
+                            {describeChatPreview(chat.preview)}
+                          </span>
+                        </span>
+                        {chat.unreadCount > 0 && (
+                          <span className={styles.badge}>
+                            {chat.unreadCount}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
             )}
@@ -620,6 +606,8 @@ export function DevModeUI({
             {currentView === "messages" && (
               <MessagesView
                 chatId={selectedConversation}
+                chatTitle={selectedChat?.title || "Chat"}
+                chatAccountId={selectedChat?.accountID}
                 apiConfig={apiConfig}
                 onBack={onBack}
                 onSendMessage={onSendMessage}
@@ -1454,15 +1442,19 @@ function SettingsModal({
 // Messages View Component
 function MessagesView({
   chatId,
+  chatTitle,
+  chatAccountId,
   apiConfig,
   onBack,
   onSendMessage,
   scrollToBottomRef,
 }: {
   chatId: string | null;
+  chatTitle: string;
+  chatAccountId?: string;
   apiConfig: { baseUrl: string; token: string } | null;
   onBack: () => void;
-  onSendMessage: (content: string) => void;
+  onSendMessage: (content: string, replyToMessageID?: string) => void;
   scrollToBottomRef?: React.MutableRefObject<(() => void) | null>;
 }) {
   const [messages, setMessages] = useState<any[]>([]);
@@ -1470,7 +1462,12 @@ function MessagesView({
   const [error, setError] = useState<string | null>(null);
   const [hasNewMessages, setHasNewMessages] = useState(false);
   const messageListRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const prevMessagesLengthRef = useRef(0);
+  const [replyTarget, setReplyTarget] = useState<{
+    id: string;
+    senderName: string;
+  } | null>(null);
 
   // Auto-scroll to bottom when messages load
   const scrollToBottom = (smooth = false) => {
@@ -1501,6 +1498,7 @@ function MessagesView({
       loadMessages();
       prevMessagesLengthRef.current = 0;
       setHasNewMessages(false);
+      setReplyTarget(null);
     }
   }, [chatId]);
 
@@ -1534,7 +1532,7 @@ function MessagesView({
     setError(null);
 
     try {
-      const config = await getApiConfig();
+      const config = apiConfig?.token ? apiConfig : await getApiConfig();
       if (!config?.token) {
         setError("Not authenticated");
         return;
@@ -1558,9 +1556,18 @@ function MessagesView({
       "message",
     ) as HTMLInputElement;
     if (input.value.trim()) {
-      onSendMessage(input.value.trim());
+      onSendMessage(input.value.trim(), replyTarget?.id);
       input.value = "";
+      setReplyTarget(null);
     }
+  };
+
+  const startReply = (msg: any) => {
+    setReplyTarget({
+      id: msg.id,
+      senderName: msg.isSender ? "yourself" : msg.senderName || "message",
+    });
+    inputRef.current?.focus();
   };
 
   const formatTime = (timestamp: string) => {
@@ -1623,9 +1630,17 @@ function MessagesView({
 
   return (
     <div className={styles.messages}>
-      <button className={styles.backButton} onClick={onBack}>
-        Back to Conversations
-      </button>
+      <div className={styles.threadHeader}>
+        <button className={styles.threadBack} onClick={onBack}>
+          <span aria-hidden="true">‹</span> Inbox
+        </button>
+        <span className={styles.threadTitle}>{chatTitle}</span>
+        {chatAccountId && (
+          <span className={styles.inboxTag}>
+            {getPlatformTag(chatAccountId)}
+          </span>
+        )}
+      </div>
 
       {isLoading ? (
         <div className={styles.loading}>Loading messages...</div>
@@ -1650,48 +1665,87 @@ function MessagesView({
               messages.map((msg) => {
                 const content = getMessageContent(msg);
                 const isImage = content.startsWith("::image:");
+                const senderLabel = msg.isSender
+                  ? "You"
+                  : msg.senderName || "Unknown";
 
                 return (
                   <div
                     key={msg.id}
-                    className={`${styles.message} ${msg.isSender ? styles.outgoing : styles.incoming}`}
+                    className={`${styles.bubbleRow} ${
+                      msg.isSender ? styles.bubbleRowOut : styles.bubbleRowIn
+                    }`}
                   >
-                    {!msg.isSender && (
-                      <span className={styles.sender}>{msg.senderName}</span>
-                    )}
-                    {isImage ? (
-                      <img
-                        src={content.replace("::image:", "")}
-                        alt="Shared image"
-                        className={styles.messageImage}
-                      />
-                    ) : (
-                      <p className={styles.content}>{content}</p>
-                    )}
-                    <span className={styles.time}>
-                      {formatTime(msg.timestamp)}
-                      {msg.isSender && (
-                        <span className={styles.msgStatus}>
-                          {msg.reactions?.length ? " +reactions" : ""}
+                    <div
+                      className={`${styles.bubble} ${
+                        msg.isSender ? styles.outgoing : styles.incoming
+                      }`}
+                    >
+                      <span className={styles.bubbleMeta}>
+                        <span className={styles.sender}>{senderLabel}</span>
+                        <span className={styles.time}>
+                          {formatTime(msg.timestamp)}
                         </span>
+                      </span>
+                      {isImage ? (
+                        <img
+                          src={content.replace("::image:", "")}
+                          alt="Shared image"
+                          className={styles.messageImage}
+                        />
+                      ) : (
+                        <p className={styles.content}>{content}</p>
                       )}
-                    </span>
+                      <div className={styles.bubbleActions}>
+                        {msg.reactions?.length ? (
+                          <span className={styles.msgStatus}>+reactions</span>
+                        ) : (
+                          <span />
+                        )}
+                        <button
+                          type="button"
+                          className={styles.replyAction}
+                          onClick={() => startReply(msg)}
+                          aria-label={`Reply to ${senderLabel}`}
+                        >
+                          Reply
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 );
               })
             )}
           </div>
 
-          <form className={styles.inputArea} onSubmit={handleSubmit}>
-            <input
-              name="message"
-              type="text"
-              placeholder="Type a message..."
-              className={styles.input}
-            />
-            <button type="submit" className={styles.sendButton}>
-              Send
-            </button>
+          <form className={styles.composer} onSubmit={handleSubmit}>
+            {replyTarget && (
+              <div className={styles.replyBanner}>
+                <span>
+                  Replying to <strong>{replyTarget.senderName}</strong>
+                </span>
+                <button
+                  type="button"
+                  className={styles.replyCancel}
+                  onClick={() => setReplyTarget(null)}
+                  aria-label="Cancel reply"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            <div className={styles.inputArea}>
+              <input
+                ref={inputRef}
+                name="message"
+                type="text"
+                placeholder="Type a message..."
+                className={styles.input}
+              />
+              <button type="submit" className={styles.sendButton}>
+                Send
+              </button>
+            </div>
           </form>
         </>
       )}

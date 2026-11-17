@@ -47,6 +47,7 @@ import {
   type ThreadModel,
 } from "./inboxLayout";
 import { PageSender } from "./pageRenderer";
+import { describeChatPreview } from "../utils/chatPreview";
 import type { SpeechApiConfig } from "../services";
 
 // ═══════════════════════════════════════════════════════════════
@@ -284,39 +285,6 @@ function truncateName(text: string, max: number): string {
   const result = `${first} ${second}`.trim();
 
   return result.slice(0, max);
-}
-
-// Calculate the scroll position to show maximum messages while keeping the bottom visible
-/**
- * Inbox preview for a chat: last message text, media placeholder or a
- * neutral fallback. Kept short because the card clamps it to one column row.
- */
-function getChatPreviewText(chat: BeeperChat): string {
-  const preview = chat.preview;
-  if (!preview) return "No messages yet";
-  const text = (preview.text || "").replace(/\s+/g, " ").trim();
-  if (text) {
-    return preview.isSender ? `You: ${text}` : text;
-  }
-  const type = (preview.type || "").toUpperCase();
-  if (preview.hasAttachment || type) {
-    switch (type) {
-      case "IMAGE":
-      case "STICKER":
-      case "VIDEO":
-        return "[Photo]";
-      case "VOICE":
-      case "AUDIO":
-        return "[Voice note]";
-      case "FILE":
-        return "[File]";
-      case "LOCATION":
-        return "[Location]";
-      default:
-        if (preview.hasAttachment) return "[Attachment]";
-    }
-  }
-  return "No messages yet";
 }
 
 /** Bubble body for a thread message (media placeholders included). */
@@ -2291,10 +2259,19 @@ export function GlassesUI({
 
   // Send message
   async function sendMessage(text: string): Promise<boolean> {
-    const selectedChat = stateRef.current.selectedChat;
+    const snapshot = stateRef.current;
+    const selectedChat = snapshot.selectedChat;
+    // Tapping a bubble opens the reply screen, so keep that bubble as the
+    // quoted message when the reply flow is active.
+    const isReplyFlow =
+      snapshot.currentScreen === "quickReply" ||
+      snapshot.currentScreen === "voiceReply";
+    const replyToMessageID = isReplyFlow
+      ? snapshot.messages[snapshot.selectedMessageIndex]?.id
+      : undefined;
     if (beeper && selectedChat) {
       try {
-        await beeper.sendMessage(selectedChat, { text });
+        await beeper.sendMessage(selectedChat, { text, replyToMessageID });
         console.log("[GlassesUI] Message sent, reloading messages:", text);
 
         // Set suppress flag to prevent WebSocket from triggering another loadMessages
@@ -2475,7 +2452,7 @@ export function GlassesUI({
         accountId: chat.accountID,
         unreadCount: chat.unreadCount,
         lastActivity: chat.lastActivity,
-        previewText: getChatPreviewText(chat),
+        previewText: describeChatPreview(chat.preview),
       })),
     [],
   );

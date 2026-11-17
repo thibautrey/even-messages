@@ -20,9 +20,10 @@
 ## ✨ Features
 
 - **📱 Multi-Platform Support** — Connect WhatsApp, Signal, Telegram, and any Beeper-supported messaging service
-- **👓 Glasses-First UX** — Optimized text-only interface for Even G2's 576×288 display
-- **⚡ Quick Replies** — Send preset responses with a single tap
-- **🔔 Unread Badges** — See at a glance which conversations have new messages
+- **👓 Glasses-First UX** — Bordered inbox cards and reply bubbles sized for Even G2's 576×288 display
+- **📥 Inbox First** — Chats open straight away; platform filters live in the native menu, no account screen
+- **⚡ Quick Replies** — Tap any bubble to reply to that message
+- **🔔 Unread Badges** — Per-chat counts plus the relative age of the last message
 - **🔄 Real-time Sync** — Messages update automatically via Beeper Desktop API
 - **💻 Dev Mode** — Full web interface for development and testing
 
@@ -97,43 +98,57 @@ npm run dev
 
 ```
 ┌─────────────┐
-│  ACCOUNTS   │  Select messaging platform
-└──────┬──────┘
+│    INBOX    │  Bordered cards: avatar, name, platform
+└──────┬──────┘  tag, relative time, preview, unread badge
        │
        ▼
 ┌─────────────┐
-│    CHATS    │  Browse conversations
+│   THREAD    │  Bubbles: incoming left, outgoing right
 └──────┬──────┘
-       │
+       │ tap a bubble
        ▼
 ┌─────────────┐
-│  MESSAGES   │  Read thread
-└──────┬──────┘
-       │
-       ▼
-┌─────────────┐
-│ QUICK REPLY │  Send preset response
+│    REPLY    │  Presets, dictation or typed text
 └─────────────┘
 ```
+
+The account list is gone: the native menu (up to 9 accounts) filters the
+inbox in place while keeping the card geometry stable.
 
 ### Display Conventions
 
 ```
-Even Msg        14:30    ← Header with time
-────────────────────────
-> [D] John Doe       [!2]   ← Selected item
-  [G] Family Group   [!5]   ← Group chat with unread
-  [D] Alice Smith           
-────────────────────────
-* Reply                  ← Action available
+Inbox - 3 new                         14:30   ← Header, unread + clock
+┌──────────────────────────────────────────┐
+│ (WA) ▸ Alice          WA            2m   │   ← Selected card
+│      Hey! Are you coming tonight?     3  │
+└──────────────────────────────────────────┘
+┌──────────────────────────────────────────┐
+│ (TG)   Bob            TG           15m   │
+│      The meeting is at 3pm            1  │
+└──────────────────────────────────────────┘
+▲▼ scroll 1/12  Click:open  2x:exit         ← Footer hints
 ```
 
-**Indicators:**
-- `>` — Currently selected item
-- `[D]` — Direct message
-- `[G]` — Group chat
-- `[!n]` — n unread messages
-- `*` — Action available
+**Inbox card:** platform avatar, `▸` selection marker, chat title, two-letter
+platform tag (`WA`, `TG`, `DC`, `SI`, …), relative time (`now`, `2m`, `1h`,
+`2d`, `1w`), one-line last-message preview and an unread count.
+
+```
+‹ Alice                                WA 3/8   ← Header, position in thread
+ ┌────────────────────────────┐
+ │ ▸ Alice - 09:38            │                   ← Incoming, left aligned
+ │   Hey! Are you coming?     │
+ └────────────────────────────┘
+              ┌────────────────────────────┐
+              │   You - 09:41              │      ← Outgoing, right aligned
+              │   Yes, 8pm.                │
+              └────────────────────────────┘
+Click:reply  2x:back
+```
+
+**Thread bubble:** sender plus `HH:MM`, wrapped body limited to two lines,
+bordered box. Tapping a bubble opens the reply screen for that message.
 
 ---
 
@@ -143,7 +158,9 @@ Even Msg        14:30    ← Header with time
 even-messages/
 ├── src/
 │   ├── glasses/
-│   │   └── GlassesUI.tsx    # Even G2 display logic
+│   │   ├── GlassesUI.tsx     # Even G2 state machine and bridge wiring
+│   │   ├── inboxLayout.ts    # Pure page specs: inbox cards + thread bubbles
+│   │   └── pageRenderer.ts   # Container rebuild vs. text upgrade
 │   ├── components/
 │   │   └── DevModeUI.tsx    # Web interface for dev
 │   └── services/
@@ -156,10 +173,11 @@ even-messages/
 
 | Technology | Purpose |
 |------------|---------|
-| [even-toolkit](https://www.npmjs.com/package/even-toolkit) | Even G2 SDK for React |
+| [@evenrealities/even_hub_sdk](https://www.npmjs.com/package/@evenrealities/even_hub_sdk) | Page container API used to draw the glasses UI |
+| [even-toolkit](https://www.npmjs.com/package/even-toolkit) | Gesture mapping, keyboard binding, keep-alive |
 | [Vite](https://vitejs.dev/) | Build tooling |
 | [TypeScript](https://www.typescriptlang.org/) | Type safety |
-| [TailwindCSS](https://tailwindcss.com/) | Styling |
+| CSS Modules with the semantic color tokens in `src/styles/variables.css` | Styling |
 
 ---
 
@@ -168,11 +186,17 @@ even-messages/
 ### Available Scripts
 
 ```bash
-npm run dev      # Start dev server with hot reload
-npm run build    # Production build
-npm run preview  # Preview production build
-npm run pack     # Build and package messages.ehpk
+npm run dev        # Start dev server with hot reload
+npm run build      # Production build
+npm run preview    # Preview production build
+npm run pack       # Build and package messages.ehpk
+npm run type-check # TypeScript only
+npm test           # Node test runner (layout + setup checks)
 ```
+
+`/?lens-preview=inbox` (or `thread`, `reply`) renders the glasses pages on a
+576×288 canvas in the browser, so layout changes can be checked without the
+headset.
 
 Packaging uses CLI `0.2.0` and explicitly selects our pinned SDK `0.0.16`
 with `--sdk-ver`, so a newer npm SDK cannot silently change the required
@@ -196,6 +220,19 @@ When running in a browser (outside Even App), keyboard controls simulate glasses
 | ↑ / ↓ | Navigate |
 | Enter | Select |
 | Escape | Back |
+
+### Web Interface
+
+The browser build mirrors the glasses structure so both surfaces stay legible
+in the same way:
+
+- **Inbox** is the default screen: account chips filter in place, and each row
+  shows the platform icon, chat title, platform tag, relative time,
+  last-message preview and unread badge.
+- **Thread** shows bordered bubbles — incoming on the left, outgoing on the
+  right — with a `Sender — HH:MM` heading and a **Reply** action that quotes
+  the message you reply to.
+- The existing light theme, Settings modal and Disclaimer are unchanged.
 
 ---
 

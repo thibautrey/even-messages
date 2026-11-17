@@ -30,7 +30,7 @@ import {
  */
 export default function App() {
   const [isGlassesConnected, setIsGlassesConnected] = useState(false)
-  const [currentView, setCurrentView] = useState<'accounts' | 'chats' | 'messages'>('chats')
+  const [currentView, setCurrentView] = useState<'chats' | 'messages'>('chats')
   const [selectedAccount, setSelectedAccount] = useState<string | null>(null)
   const [selectedChat, setSelectedChat] = useState<string | null>(null)
   const [isAuthenticated, setIsAuthenticated] = useState(false)
@@ -241,23 +241,17 @@ export default function App() {
     setChats([])
     setSelectedAccount(null)
     setSelectedChat(null)
-    setCurrentView('accounts')
+    setCurrentView('chats')
     setApiConfig(null)
     await clearApiConfig()
     await clearLastOpenedState()
   }, [])
 
   const handleAccountSelect = useCallback((id: string) => {
-    if (!id) {
-      // Go back to accounts view
-      setSelectedAccount(null)
-      setSelectedChat(null)
-      setCurrentView('accounts')
-    } else {
-      setSelectedAccount(id)
-      setSelectedChat(null)
-      setCurrentView('chats')
-    }
+    // Account chips filter the inbox in place; no separate accounts screen.
+    setSelectedAccount(!id || id === 'all' ? 'all' : id)
+    setSelectedChat(null)
+    setCurrentView('chats')
   }, [])
 
   const handleChatSelect = useCallback(async (id: string) => {
@@ -275,19 +269,15 @@ export default function App() {
     if (currentView === 'messages') {
       setSelectedChat(null)
       setCurrentView('chats')
-    } else if (currentView === 'chats') {
-      setSelectedAccount(null)
-      setSelectedChat(null)
-      setCurrentView('accounts')
     }
   }, [currentView])
 
-  const handleSendMessage = useCallback(async (content: string) => {
+  const handleSendMessage = useCallback(async (content: string, replyToMessageID?: string) => {
     if (!apiConfig?.token || !selectedChat) return
     
     const client = new BeeperClient(apiConfig)
     try {
-      await client.sendMessage(selectedChat, { text: content })
+      await client.sendMessage(selectedChat, { text: content, replyToMessageID })
       console.log('[App] Message sent:', content)
     } catch (err) {
       console.error('[App] Failed to send message:', err)

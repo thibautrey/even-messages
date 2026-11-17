@@ -466,130 +466,6 @@ body {
   color: var(--color-tc-1st);
 }
 
-/* Lists using BC - 1st for surface background */
-.list {
-  min-height: 100%;
-}
-
-.list h2 {
-  margin: 0 0 0.5rem;
-  font-size: 1.25rem;
-  color: var(--color-tc-1st);
-}
-
-.countInfo {
-  color: var(--color-tc-2nd);
-  font-size: 0.875rem;
-  margin-bottom: 1.5rem;
-}
-
-/* List items using BC - 2nd for subtle background */
-.listItem {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-  width: 100%;
-  padding: 1rem;
-  background: var(--color-bc-2nd);
-  border: 1px solid var(--color-bc-4th);
-  border-radius: 0.75rem;
-  margin-bottom: 0.75rem;
-  cursor: pointer;
-  transition: all 0.2s;
-  text-align: left;
-}
-
-.listItem:hover {
-  background: var(--color-bc-3rd);
-  border-color: var(--color-tc-2nd);
-}
-
-.listItem:last-child {
-  margin-bottom: 0;
-}
-
-/* Icon uses BC - Highlight for primary accent */
-.icon {
-  width: 40px;
-  height: 40px;
-  background: var(--color-bc-highlight);
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: var(--color-tc-highlight);
-  flex-shrink: 0;
-}
-
-.icon svg {
-  width: 20px;
-  height: 20px;
-}
-
-.accountInfo,
-.convInfo {
-  flex: 1;
-  min-width: 0;
-}
-
-.name {
-  display: block;
-  color: var(--color-tc-1st);
-  font-weight: 500;
-  margin-bottom: 0.25rem;
-}
-
-/* Secondary text using TC - 2nd */
-.accountId,
-.preview {
-  display: block;
-  color: var(--color-tc-2nd);
-  font-size: 0.75rem;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Badge uses BC - Highlight */
-.badge {
-  background: var(--color-bc-highlight);
-  color: var(--color-tc-highlight);
-  padding: 0.25rem 0.625rem;
-  border-radius: 1rem;
-  font-size: 0.75rem;
-  font-weight: 600;
-}
-
-.allChats {
-  border-style: dashed;
-}
-
-/* All Chats icon uses TC - Green for success/connected */
-.allChats .icon {
-  background: var(--color-tc-green);
-}
-
-.backButton {
-  display: block;
-  width: 100%;
-  padding: 0.75rem 1rem;
-  background: transparent;
-  border: 1px solid var(--color-bc-4th);
-  border-radius: 0.5rem;
-  color: var(--color-tc-2nd);
-  cursor: pointer;
-  margin-bottom: 1rem;
-  text-align: left;
-  transition: all 0.2s;
-}
-
-.backButton:hover {
-  background: var(--color-bc-2nd);
-  color: var(--color-tc-1st);
-}
-
 /* Messages view */
 .messages {
   display: flex;
@@ -606,35 +482,82 @@ body {
   position: relative;
 }
 
-.message {
-  max-width: 75%;
-  margin-bottom: 1rem;
-  padding: 0.75rem 1rem;
-  border-radius: 1rem;
+/* Thread bubbles: bordered, light theme, sender + time meta row */
+.bubbleRow {
+  display: flex;
+  width: 100%;
+  margin-bottom: 0.75rem;
+}
+
+.bubbleRowIn {
+  justify-content: flex-start;
+}
+
+.bubbleRowOut {
+  justify-content: flex-end;
+}
+
+.bubble {
+  max-width: 74%;
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--color-bc-4th);
+  border-radius: 0.875rem;
+  background: var(--color-bc-1st);
+  color: var(--color-tc-1st);
   position: relative;
 }
 
-/* Incoming messages use BC - 2nd */
-.incoming {
-  background: var(--color-bc-2nd);
-  align-self: flex-start;
+.bubbleRowIn .bubble {
   border-bottom-left-radius: 0.25rem;
-  color: var(--color-tc-1st);
 }
 
-/* Outgoing messages use BC - Highlight + TC - Highlight */
-.outgoing {
-  background: var(--color-bc-highlight);
-  align-self: flex-end;
+.bubbleRowOut .bubble {
+  background: var(--color-bc-2nd);
   border-bottom-right-radius: 0.25rem;
-  color: var(--color-tc-highlight);
+}
+
+.bubbleMeta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.25rem;
+}
+
+.bubbleMeta .time {
+  display: inline;
+  margin: 0;
+  font-size: 0.6875rem;
+}
+
+.bubbleActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 0.375rem;
+}
+
+.replyAction {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--color-tc-2nd);
+  font-size: 0.6875rem;
+  cursor: pointer;
+}
+
+.replyAction:hover {
+  color: var(--color-tc-1st);
+  text-decoration: underline;
 }
 
 .sender {
   display: block;
   font-size: 0.75rem;
-  color: var(--color-tc-2nd);
-  margin-bottom: 0.25rem;
+  font-weight: 500;
+  color: var(--color-tc-1st);
+  margin-bottom: 0;
 }
 
 .content {
@@ -697,6 +620,43 @@ body {
   }
 }
 
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.replyBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.4rem 0.75rem;
+  border-left: 2px solid var(--color-bc-highlight);
+  border-radius: 0.375rem;
+  background: var(--color-bc-2nd);
+  color: var(--color-tc-2nd);
+  font-size: 0.75rem;
+}
+
+.replyBanner strong {
+  color: var(--color-tc-1st);
+}
+
+.replyCancel {
+  background: none;
+  border: none;
+  padding: 0 0.25rem;
+  font-size: 1rem;
+  line-height: 1;
+  color: var(--color-tc-2nd);
+  cursor: pointer;
+}
+
+.replyCancel:hover {
+  color: var(--color-tc-1st);
+}
+
 .inputArea {
   display: flex;
   gap: 0.75rem;
@@ -732,6 +692,195 @@ body {
 
 .sendButton:hover {
   opacity: 0.9;
+}
+
+/* Inbox */
+.inbox {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+
+.chipRow {
+  display: flex;
+  gap: 0.5rem;
+  overflow-x: auto;
+  padding-bottom: 0.25rem;
+  scrollbar-width: none;
+}
+
+.chipRow::-webkit-scrollbar {
+  display: none;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--color-bc-4th);
+  border-radius: 999px;
+  background: var(--color-bc-1st);
+  color: var(--color-tc-2nd);
+  font-size: 0.8125rem;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.chip:hover {
+  background: var(--color-bc-2nd);
+  color: var(--color-tc-1st);
+}
+
+.chipActive {
+  background: var(--color-bc-highlight);
+  border-color: var(--color-bc-highlight);
+  color: var(--color-tc-highlight);
+}
+
+.chipActive:hover {
+  background: var(--color-bc-highlight);
+  color: var(--color-tc-highlight);
+}
+
+.chipCount {
+  font-size: 0.6875rem;
+  opacity: 0.6;
+}
+
+.inboxList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.inboxCard {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.875rem;
+  border: 1px solid var(--color-bc-4th);
+  border-radius: 0.875rem;
+  background: var(--color-bc-1st);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s;
+}
+
+.inboxCard:hover {
+  background: var(--color-bc-2nd);
+  border-color: var(--color-tc-2nd);
+}
+
+.inboxCardUnread {
+  border-left: 3px solid var(--color-bc-highlight);
+  padding-left: 0.75rem;
+}
+
+.avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border: 1.5px solid var(--color-bc-4th);
+  border-radius: 50%;
+  background: var(--color-bc-2nd);
+}
+
+.inboxBody {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.inboxTopRow {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.inboxName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--color-tc-1st);
+}
+
+.inboxTag {
+  flex-shrink: 0;
+  padding: 0 0.25rem;
+  border: 1px solid var(--color-bc-4th);
+  border-radius: 0.25rem;
+  font-size: 0.625rem;
+  letter-spacing: 0.04em;
+  color: var(--color-tc-2nd);
+}
+
+.inboxTime {
+  flex-shrink: 0;
+  font-size: 0.6875rem;
+  color: var(--color-tc-2nd);
+}
+
+.inboxPreview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8125rem;
+  color: var(--color-tc-2nd);
+}
+
+.navBadge {
+  margin-left: 0.4rem;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  background: var(--color-bc-highlight);
+  color: var(--color-tc-highlight);
+  font-size: 0.6875rem;
+}
+
+/* Thread header */
+.threadHeader {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.threadBack {
+  padding: 0.25rem 0.5rem;
+  border: none;
+  border-radius: 0.25rem;
+  background: none;
+  color: var(--color-tc-2nd);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.threadBack:hover {
+  background: var(--color-bc-2nd);
+  color: var(--color-tc-1st);
+}
+
+.threadTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--color-tc-1st);
 }
 
 /* States */

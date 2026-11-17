@@ -16,7 +16,7 @@ export interface AppConfig {
   lastOpened?: {
     accountId: string | null
     chatId: string | null
-    view: 'accounts' | 'chats' | 'messages'
+    view: 'chats' | 'messages'
   }
   disclaimerAcknowledged?: number
 }
@@ -244,7 +244,7 @@ export async function clearSpeechApiConfig(): Promise<void> {
 /**
  * Save the last opened conversation state
  */
-export async function saveLastOpenedState(state: { accountId: string | null; chatId: string | null; view: 'accounts' | 'chats' | 'messages' }): Promise<void> {
+export async function saveLastOpenedState(state: { accountId: string | null; chatId: string | null; view: 'chats' | 'messages' }): Promise<void> {
   const config = await getConfig()
   config.lastOpened = state
   await saveConfig(config)
@@ -253,7 +253,7 @@ export async function saveLastOpenedState(state: { accountId: string | null; cha
 /**
  * Get the last opened conversation state
  */
-export async function getLastOpenedState(): Promise<{ accountId: string | null; chatId: string | null; view: 'accounts' | 'chats' | 'messages' } | null> {
+export async function getLastOpenedState(): Promise<{ accountId: string | null; chatId: string | null; view: 'chats' | 'messages' } | null> {
   const config = await getConfig()
   return config.lastOpened || null
 }

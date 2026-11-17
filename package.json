@@ -1,6 +1,6 @@
 {
   "name": "even-messages",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "private": true,
   "description": "Smart glasses messaging app using the Beeper API",
   "scripts": {
