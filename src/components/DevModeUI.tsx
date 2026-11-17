@@ -1,15 +1,29 @@
-import { useState, useRef, useEffect } from "react";
+import { useCallback, useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
 import {
   BeeperAccount,
   BeeperChat,
   BeeperDiscoveryProgress,
+  clearSpeechModel,
+  collectSpeechDiagnostics,
+  downloadDiagnostics,
+  downloadSpeechModel,
   findBeeperDesktop,
+  formatBytes,
   formatMessageText,
   getApiConfig,
+  getLocalSpeechTranscriber,
+  getModelCacheStatus,
   listSpeechProviderModels,
-  type SpeechApiConfig,
+  runBundledSpeechDiagnostics,
+  SPEECH_MODEL,
+  type ModelCacheStatus,
+  type SpeechDiagnosticReport,
+  type SpeechDiagnosticRun,
+  type SpeechEngine,
+  type SpeechLanguage,
   type SpeechProviderModel,
+  type SpeechSettings,
 } from "../services";
 import { PlatformIcon } from "./PlatformIcon";
 import styles from "./DevModeUI.module.css";
@@ -304,16 +318,12 @@ interface DevModeUIProps {
   showSettings?: boolean;
   isSettingsDefaultOpen?: boolean;
   apiConfig?: { baseUrl: string; token: string } | null;
-  speechConfig?: SpeechApiConfig | null;
+  speechSettings?: SpeechSettings | null;
   onLogout?: () => void;
   onOpenSettings?: () => void;
   onCloseSettings?: () => void;
   onSaveSettings?: (baseUrl: string, token: string) => void;
-  onSaveSpeechSettings?: (
-    baseUrl: string,
-    token: string,
-    model: string,
-  ) => void;
+  onSaveSpeechSettings?: (settings: SpeechSettings) => void | Promise<void>;
   onChannelSelect: (id: string) => void;
   onConversationSelect: (id: string) => void;
   onBack: () => void;
@@ -334,7 +344,7 @@ export function DevModeUI({
   error,
   showSettings = false,
   apiConfig = null,
-  speechConfig = null,
+  speechSettings = null,
   onLogout,
   onOpenSettings,
   onCloseSettings,
@@ -443,7 +453,7 @@ export function DevModeUI({
           onSave={onSaveSettings!}
           onSaveSpeech={onSaveSpeechSettings!}
           apiConfig={apiConfig}
-          speechConfig={speechConfig}
+          speechSettings={speechSettings}
           onClose={onCloseSettings!}
         />
       )}
@@ -660,9 +670,14 @@ export function DevModeUI({
           <span className={styles.statusBadge}>
             <span
               className={`${styles.statusDot} ${
-                speechConfig?.baseUrl && speechConfig?.model
-                  ? styles.statusOnline
-                  : styles.statusOffline
+                speechSettings?.engine === "remote"
+                  ? speechSettings.remote?.baseUrl &&
+                    speechSettings.remote?.model
+                    ? styles.statusOnline
+                    : styles.statusOffline
+                  : speechSettings?.engine === "local"
+                    ? styles.statusOnline
+                    : styles.statusOffline
               }`}
             />
             Speech
@@ -1237,18 +1252,98 @@ function BeeperSettingsPane({
 
 function SpeechSettingsPane({
   onSave,
-  speechConfig,
+  speechSettings,
 }: {
-  onSave: (baseUrl: string, token: string, model: string) => void;
-  speechConfig: SpeechApiConfig | null;
+  onSave: (settings: SpeechSettings) => void | Promise<void>;
+  speechSettings: SpeechSettings | null;
 }) {
-  const [baseUrl, setBaseUrl] = useState(speechConfig?.baseUrl || "");
-  const [token, setToken] = useState(speechConfig?.token || "");
-  const [selectedModel, setSelectedModel] = useState(speechConfig?.model || "");
+  const initialSettings = speechSettings ?? {
+    engine: "local" as SpeechEngine,
+    language: "fr" as SpeechLanguage,
+    maxRecordingSeconds: 45,
+    remote: null,
+  };
+  const [engine, setEngine] = useState<SpeechEngine>(initialSettings.engine);
+  const [language, setLanguage] = useState<SpeechLanguage>(
+    initialSettings.language,
+  );
+  const [maxRecordingSeconds, setMaxRecordingSeconds] = useState(
+    initialSettings.maxRecordingSeconds,
+  );
+  const [baseUrl, setBaseUrl] = useState(
+    initialSettings.remote?.baseUrl || "",
+  );
+  const [token, setToken] = useState(initialSettings.remote?.token || "");
+  const [selectedModel, setSelectedModel] = useState(
+    initialSettings.remote?.model || "",
+  );
   const [showToken, setShowToken] = useState(false);
   const [models, setModels] = useState<SpeechProviderModel[]>([]);
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const [cacheStatus, setCacheStatus] = useState<ModelCacheStatus | null>(
+    null,
+  );
+  const [isPreparing, setIsPreparing] = useState(false);
+  const [prepareProgress, setPrepareProgress] = useState<number | null>(null);
+  const [prepareError, setPrepareError] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<SpeechDiagnosticRun | null>(
+    null,
+  );
+  const [testError, setTestError] = useState<string | null>(null);
+  const [isTesting, setIsTesting] = useState(false);
+  const [diagnosticReport, setDiagnosticReport] =
+    useState<SpeechDiagnosticReport | null>(null);
+  const [diagnosticRuns, setDiagnosticRuns] = useState<SpeechDiagnosticRun[]>(
+    [],
+  );
+  const [diagnosticErrors, setDiagnosticErrors] = useState<string[]>([]);
+  const transcriber = getLocalSpeechTranscriber();
+  const runtime = transcriber.getStats();
+
+  const refreshCache = useCallback(async () => {
+    try {
+      const status = await getModelCacheStatus(false);
+      setCacheStatus(status);
+    } catch (error) {
+      setPrepareError(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCache();
+  }, [refreshCache]);
+
+  const handlePrepare = async () => {
+    if (isPreparing) return;
+    setIsPreparing(true);
+    setPrepareError(null);
+    setPrepareProgress(0);
+    try {
+      await downloadSpeechModel((progress) => {
+        setPrepareProgress(progress.progress);
+      });
+      await refreshCache();
+    } catch (error) {
+      setPrepareError(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setIsPreparing(false);
+      setPrepareProgress(null);
+    }
+  };
+
+  const handleClearModel = async () => {
+    await clearSpeechModel();
+    await refreshCache();
+    setDiagnosticReport(null);
+    setDiagnosticRuns([]);
+    setDiagnosticErrors([]);
+    setTestResult(null);
+  };
 
   const handleLoadModels = async () => {
     if (!baseUrl.trim() || !token.trim()) {
@@ -1281,105 +1376,397 @@ function SpeechSettingsPane({
 
   const handleModelSelect = (modelId: string) => {
     setSelectedModel(modelId);
-    onSave(baseUrl.trim(), token.trim(), modelId);
+    void onSave({
+      engine: "remote",
+      language,
+      maxRecordingSeconds,
+      remote: { baseUrl: baseUrl.trim(), token: token.trim(), model: modelId },
+    });
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    onSave(baseUrl.trim(), token.trim(), selectedModel.trim());
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (engine === "remote") {
+      if (!baseUrl.trim() || !token.trim() || !selectedModel.trim()) return;
+      await onSave({
+        engine: "remote",
+        language,
+        maxRecordingSeconds,
+        remote: {
+          baseUrl: baseUrl.trim(),
+          token: token.trim(),
+          model: selectedModel.trim(),
+        },
+      });
+      return;
+    }
+    await onSave({
+      engine: "local",
+      language,
+      maxRecordingSeconds,
+      remote:
+        baseUrl.trim() && token.trim() && selectedModel.trim()
+          ? {
+              baseUrl: baseUrl.trim(),
+              token: token.trim(),
+              model: selectedModel.trim(),
+            }
+          : null,
+    });
+  };
+
+  const handleEngineChange = (next: SpeechEngine) => {
+    setEngine(next);
+    void onSave({
+      engine: next,
+      language,
+      maxRecordingSeconds,
+      remote:
+        baseUrl.trim() && token.trim() && selectedModel.trim()
+          ? {
+              baseUrl: baseUrl.trim(),
+              token: token.trim(),
+              model: selectedModel.trim(),
+            }
+          : null,
+    });
+  };
+
+  const handleLanguageChange = (next: SpeechLanguage) => {
+    setLanguage(next);
+    if (engine === "local") {
+      void onSave({
+        engine,
+        language: next,
+        maxRecordingSeconds,
+        remote: null,
+      });
+    }
+  };
+
+  const handleRecordingLimitChange = (value: number) => {
+    const next = Math.min(120, Math.max(5, Math.round(value)));
+    setMaxRecordingSeconds(next);
+    void onSave({
+      engine,
+      language,
+      maxRecordingSeconds: next,
+      remote:
+        baseUrl.trim() && token.trim() && selectedModel.trim()
+          ? {
+              baseUrl: baseUrl.trim(),
+              token: token.trim(),
+              model: selectedModel.trim(),
+            }
+          : null,
+    });
+  };
+
+  const handleTest = async () => {
+    if (isTesting) return;
+    setIsTesting(true);
+    setTestError(null);
+    setTestResult(null);
+    try {
+      const result = await runBundledSpeechDiagnostics(language);
+      setDiagnosticReport(result.report);
+      setDiagnosticRuns(result.report.runs);
+      setDiagnosticErrors(result.report.errors);
+      setTestResult(result.run);
+      if (result.report.errors.length > 0) {
+        setTestError(result.report.errors[0]);
+      }
+      await refreshCache();
+    } catch (error) {
+      setTestError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleExport = async () => {
+    const report =
+      diagnosticReport ??
+      (await collectSpeechDiagnostics({
+        runs: diagnosticRuns,
+        errors: diagnosticErrors,
+      }));
+    downloadDiagnostics(report);
   };
 
   return (
     <form onSubmit={handleSubmit} className={styles.modalBody}>
       <div className={styles.formGroup}>
-        <label htmlFor="speechBaseUrl">Speech API Base URL</label>
-        <input
-          id="speechBaseUrl"
-          type="url"
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          placeholder="Enter the provider endpoint"
-          required
-        />
+        <label htmlFor="speechEngine">Speech Engine</label>
+        <select
+          id="speechEngine"
+          className={styles.selectInput}
+          value={engine}
+          onChange={(event) =>
+            handleEngineChange(event.target.value as SpeechEngine)
+          }
+        >
+          <option value="local">Local - On-device (recommended)</option>
+          <option value="remote">Remote - OpenAI-compatible API (legacy)</option>
+        </select>
         <span className={styles.hint}>
-          OpenAI-compatible API root. Models are loaded from `/models`.
+          Local transcription runs Whisper Tiny entirely in this WebView. Audio
+          never leaves the phone.
         </span>
       </div>
 
       <div className={styles.formGroup}>
-        <label htmlFor="speechToken">Speech API Token</label>
-        <div className={styles.tokenInputWrapper}>
-          <input
-            id="speechToken"
-            type={showToken ? "text" : "password"}
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            placeholder="Enter provider token"
-            required
-          />
-          <button
-            type="button"
-            className={styles.toggleToken}
-            onClick={() => setShowToken(!showToken)}
-          >
-            {showToken ? "Hide" : "Show"}
-          </button>
-        </div>
+        <label htmlFor="speechLanguage">Language</label>
+        <select
+          id="speechLanguage"
+          className={styles.selectInput}
+          value={language}
+          onChange={(event) =>
+            handleLanguageChange(event.target.value as SpeechLanguage)
+          }
+        >
+          <option value="fr">French</option>
+          <option value="en">English</option>
+          <option value="auto">Automatic detection</option>
+        </select>
         <span className={styles.hint}>
-          Used to fetch available models and for later transcription requests.
+          Forcing the language is more reliable with Whisper Tiny; automatic
+          detection adds an extra decoding step.
         </span>
       </div>
 
-      <div className={styles.modalActions}>
-        <button type="submit" className={styles.saveButton}>
-          Save Settings
-        </button>
-        <button
-          type="button"
-          className={styles.cancelButton}
-          onClick={handleLoadModels}
-          disabled={isLoadingModels}
-        >
-          {isLoadingModels ? "Loading Models..." : "Load Models"}
-        </button>
+      <div className={styles.formGroup}>
+        <label htmlFor="speechMaxSeconds">Maximum recording (seconds)</label>
+        <input
+          id="speechMaxSeconds"
+          type="number"
+          min={5}
+          max={120}
+          step={1}
+          value={maxRecordingSeconds}
+          onChange={(event) =>
+            handleRecordingLimitChange(Number(event.target.value))
+          }
+        />
+        <span className={styles.hint}>
+          Recording stops automatically at this duration (default 45 s).
+        </span>
       </div>
 
-      <div className={styles.modelSection}>
-        <div className={styles.modelSectionHeader}>
-          <h3>Available Models</h3>
-          {selectedModel && (
-            <span className={styles.selectedModel}>Selected: {selectedModel}</span>
-          )}
-        </div>
-
-        {modelsError && <p className={styles.inlineError}>{modelsError}</p>}
-
-        {models.length === 0 && !modelsError && (
-          <p className={styles.emptyState}>
-            Load models to choose the speech-to-text model.
-          </p>
-        )}
-
-        {models.length > 0 && (
-          <div className={styles.modelList}>
-            {models.map((model) => (
+      {engine === "local" ? (
+        <>
+          <div className={styles.modelSection}>
+            <div className={styles.modelSectionHeader}>
+              <h3>On-device model</h3>
+              <span className={styles.selectedModel}>
+                {SPEECH_MODEL.label}
+              </span>
+            </div>
+            <ul className={styles.speechFacts}>
+              <li>Model size: {formatBytes(SPEECH_MODEL.totalBytes)}</li>
+              <li>
+                Cache: {cacheStatus?.cached ? "ready" : "not downloaded"} (
+                {cacheStatus?.verifiedFiles ?? 0}/
+                {cacheStatus?.totalFiles ?? SPEECH_MODEL.files.length} files)
+              </li>
+              <li>
+                Backend: WASM (SIMD {runtime.runtime?.simd ? "yes" : "unknown"},
+                threads {runtime.runtime?.threads ?? 1})
+              </li>
+              <li>
+                WebGPU:{" "}
+                {runtime.runtime?.webgpuAvailable
+                  ? "available (not used yet)"
+                  : "not available"}
+              </li>
+            </ul>
+            <div className={styles.modalActions}>
               <button
-                key={model.id}
                 type="button"
-                className={`${styles.modelItem} ${
-                  selectedModel === model.id ? styles.modelItemSelected : ""
-                }`}
-                onClick={() => handleModelSelect(model.id)}
+                className={styles.saveButton}
+                onClick={handlePrepare}
+                disabled={isPreparing}
               >
-                <span className={styles.modelName}>{model.id}</span>
-                <span className={styles.modelMeta}>
-                  {model.owned_by || "provider model"}
-                </span>
+                {isPreparing
+                  ? `Downloading... ${Math.round((prepareProgress ?? 0) * 100)}%`
+                  : cacheStatus?.cached
+                    ? "Verify / re-download"
+                    : "Download model"}
               </button>
-            ))}
+              <button
+                type="button"
+                className={styles.cancelButton}
+                onClick={handleClearModel}
+                disabled={isPreparing}
+              >
+                Delete cached model
+              </button>
+            </div>
+            {prepareError && <p className={styles.inlineError}>{prepareError}</p>}
           </div>
-        )}
-      </div>
+
+          <div className={styles.modelSection}>
+            <div className={styles.modelSectionHeader}>
+              <h3>Diagnostics</h3>
+              {runtime.runtime && (
+                <span className={styles.selectedModel}>
+                  RTF{" "}
+                  {runtime.lastRealTimeFactor != null
+                    ? runtime.lastRealTimeFactor.toFixed(2)
+                    : "-"}
+                </span>
+              )}
+            </div>
+            <ul className={styles.speechFacts}>
+              <li>
+                Worker boot: {runtime.workerBootMs ?? "-"} ms · Model load:{" "}
+                {runtime.modelLoadMs ?? "-"} ms
+              </li>
+              <li>
+                First transcription: {runtime.firstTranscriptionMs ?? "-"} ms ·
+                Last: {runtime.lastTranscriptionMs ?? "-"} ms
+              </li>
+              <li>
+                Last audio:{" "}
+                {runtime.lastAudioSeconds != null
+                  ? `${runtime.lastAudioSeconds.toFixed(2)} s`
+                  : "-"}
+                {" · "}
+                RTF{" "}
+                {runtime.lastRealTimeFactor != null
+                  ? runtime.lastRealTimeFactor.toFixed(2)
+                  : "-"}
+              </li>
+              <li>
+                Blocked network requests: {runtime.blockedExternalRequests}
+              </li>
+            </ul>
+            <div className={styles.modalActions}>
+              <button
+                type="button"
+                className={styles.saveButton}
+                onClick={handleTest}
+                disabled={isTesting}
+              >
+                {isTesting ? "Running..." : "Run 5 s French sample"}
+              </button>
+            </div>
+            <div className={styles.modalActions}>
+              <button
+                type="button"
+                className={styles.cancelButton}
+                onClick={handleExport}
+              >
+                Export diagnostic JSON
+              </button>
+            </div>
+            {testResult && (
+              <p className={styles.hint}>
+                {testResult.audioSeconds.toFixed(2)} s audio ·{" "}
+                {testResult.computeMs} ms compute · RTF{" "}
+                {testResult.realTimeFactor.toFixed(2)} ·{" "}
+                {testResult.empty ? "no text" : `${testResult.textLength} chars`}
+              </p>
+            )}
+            {testError && <p className={styles.inlineError}>{testError}</p>}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className={styles.formGroup}>
+            <label htmlFor="speechBaseUrl">Speech API Base URL</label>
+            <input
+              id="speechBaseUrl"
+              type="url"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="Enter the provider endpoint"
+              required={engine === "remote"}
+            />
+            <span className={styles.hint}>
+              OpenAI-compatible API root. Models are loaded from `/models`.
+            </span>
+          </div>
+
+          <div className={styles.formGroup}>
+            <label htmlFor="speechToken">Speech API Token</label>
+            <div className={styles.tokenInputWrapper}>
+              <input
+                id="speechToken"
+                type={showToken ? "text" : "password"}
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="Enter provider token"
+                required={engine === "remote"}
+              />
+              <button
+                type="button"
+                className={styles.toggleToken}
+                onClick={() => setShowToken(!showToken)}
+              >
+                {showToken ? "Hide" : "Show"}
+              </button>
+            </div>
+            <span className={styles.hint}>
+              Used to fetch available models and for later transcription
+              requests.
+            </span>
+          </div>
+
+          <div className={styles.modalActions}>
+            <button type="submit" className={styles.saveButton}>
+              Save Settings
+            </button>
+            <button
+              type="button"
+              className={styles.cancelButton}
+              onClick={handleLoadModels}
+              disabled={isLoadingModels}
+            >
+              {isLoadingModels ? "Loading Models..." : "Load Models"}
+            </button>
+          </div>
+
+          <div className={styles.modelSection}>
+            <div className={styles.modelSectionHeader}>
+              <h3>Available Models</h3>
+              {selectedModel && (
+                <span className={styles.selectedModel}>
+                  Selected: {selectedModel}
+                </span>
+              )}
+            </div>
+
+            {modelsError && <p className={styles.inlineError}>{modelsError}</p>}
+
+            {models.length === 0 && !modelsError && (
+              <p className={styles.emptyState}>
+                Load models to choose the speech-to-text model.
+              </p>
+            )}
+
+            {models.length > 0 && (
+              <div className={styles.modelList}>
+                {models.map((model) => (
+                  <button
+                    key={model.id}
+                    type="button"
+                    className={`${styles.modelItem} ${
+                      selectedModel === model.id ? styles.modelItemSelected : ""
+                    }`}
+                    onClick={() => handleModelSelect(model.id)}
+                  >
+                    <span className={styles.modelName}>{model.id}</span>
+                    <span className={styles.modelMeta}>
+                      {model.owned_by || "provider model"}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
     </form>
   );
 }
@@ -1389,13 +1776,13 @@ function SettingsModal({
   onSave,
   onSaveSpeech,
   apiConfig,
-  speechConfig,
+  speechSettings,
   onClose,
 }: {
   onSave: (baseUrl: string, token: string) => void;
-  onSaveSpeech: (baseUrl: string, token: string, model: string) => void;
+  onSaveSpeech: (settings: SpeechSettings) => void | Promise<void>;
   apiConfig: { baseUrl: string; token: string } | null;
-  speechConfig: SpeechApiConfig | null;
+  speechSettings: SpeechSettings | null;
   onClose: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<SettingsTab>("beeper");
@@ -1434,7 +1821,10 @@ function SettingsModal({
         {activeTab === "beeper" ? (
           <BeeperSettingsPane onSave={onSave} savedConfig={apiConfig} />
         ) : (
-          <SpeechSettingsPane onSave={onSaveSpeech} speechConfig={speechConfig} />
+          <SpeechSettingsPane
+            onSave={onSaveSpeech}
+            speechSettings={speechSettings}
+          />
         )}
 
         <div className={styles.modalFooterActions}>

@@ -47,7 +47,15 @@ import {
   CHAT_ICON_WIDTH,
   CHAT_ROW_HEIGHT,
 } from "./platformImages";
-import type { SpeechApiConfig } from "../services";
+import {
+  isAbortError,
+  maxPcmBytesForSeconds,
+  mergeAudioChunks,
+  selectSpeechTranscriber,
+  SpeechError,
+  type SpeechSettings,
+  type SpeechTranscriber,
+} from "../services/speech";
 
 // ═══════════════════════════════════════════════════════════════
 // DISPLAY CONSTANTS
@@ -134,12 +142,40 @@ const VOICE_MIC_UNAVAILABLE_STATUS = "Mic unavailable";
 const VOICE_TRANSCRIPTION_FAILED_STATUS = "Transcription failed";
 const VOICE_SENDING_STATUS = "Sending...";
 const VOICE_SEND_FAILED_STATUS = "Send failed - click to retry";
+const VOICE_PREPARING_STATUS = "Preparing speech engine...";
+const VOICE_DOWNLOADING_STATUS = "Downloading model...";
+const VOICE_LOADING_STATUS = "Loading model...";
+const VOICE_LISTENING_STATUS = "Listening...";
+const VOICE_TRANSCRIBING_LOCAL_STATUS = "Transcribing locally...";
+const VOICE_TRANSCRIBING_REMOTE_STATUS = "Transcribing...";
+const VOICE_READY_STATUS = "Ready to send";
+const VOICE_NO_SPEECH_STATUS = "No speech detected";
+const VOICE_ENGINE_UNAVAILABLE_STATUS = "Speech engine unavailable";
+const VOICE_NOT_ENOUGH_MEMORY_STATUS = "Not enough memory";
+const VOICE_MODEL_DOWNLOAD_NEEDED_STATUS = "Model download needed";
+const VOICE_NO_AUDIO_STATUS = "No audio captured";
+const VOICE_RECORDING_LIMIT_STATUS = "Recording limit reached";
+
+function isVoicePreparingStatus(status: string | null): boolean {
+  return (
+    status === VOICE_PREPARING_STATUS ||
+    status === VOICE_DOWNLOADING_STATUS ||
+    status === VOICE_LOADING_STATUS ||
+    Boolean(status && status.startsWith("Downloading model...")) ||
+    Boolean(status && status.startsWith("Loading model..."))
+  );
+}
+
+function isVoiceTranscribingStatus(status: string | null): boolean {
+  return (
+    status === VOICE_TRANSCRIBING_LOCAL_STATUS ||
+    status === VOICE_TRANSCRIBING_REMOTE_STATUS
+  );
+}
+
 const MESSAGE_DETAIL_REBUILD_MAX_CHARS = 950;
 const MESSAGE_DETAIL_UPGRADE_MAX_CHARS = 2000;
 const NATIVE_OVERLAY_EVENT_DEBOUNCE_MS = 250;
-const PCM_SAMPLE_RATE = 16000;
-const PCM_BITS_PER_SAMPLE = 16;
-const PCM_CHANNELS = 1;
 
 const NATIVE_REPLY_CONTAINER = {
   QUICK_TITLE_ID: 201,
@@ -267,10 +303,6 @@ interface AppState {
   voiceStatus: string | null;
   voiceTranscript: string;
   voiceAudioBytes: number;
-}
-
-interface TranscriptionResponse {
-  text?: string;
 }
 
 // Demo mode trigger: 5 clicks within 1 second
@@ -558,82 +590,6 @@ function getMaxIndex(state: AppState): number {
         case "messageDetail":
           return 0;
   }
-}
-
-function normalizeSpeechBaseUrl(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, "");
-}
-
-function mergeAudioChunks(chunks: Uint8Array[]): Uint8Array {
-  const totalLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const merged = new Uint8Array(totalLength);
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.length;
-  }
-
-  return merged;
-}
-
-function writeAscii(view: DataView, offset: number, value: string): void {
-  for (let index = 0; index < value.length; index += 1) {
-    view.setUint8(offset + index, value.charCodeAt(index));
-  }
-}
-
-function pcmToWavBlob(pcm: Uint8Array): Blob {
-  const headerLength = 44;
-  const wavBuffer = new ArrayBuffer(headerLength + pcm.length);
-  const view = new DataView(wavBuffer);
-  const byteRate = PCM_SAMPLE_RATE * PCM_CHANNELS * (PCM_BITS_PER_SAMPLE / 8);
-  const blockAlign = PCM_CHANNELS * (PCM_BITS_PER_SAMPLE / 8);
-
-  writeAscii(view, 0, "RIFF");
-  view.setUint32(4, 36 + pcm.length, true);
-  writeAscii(view, 8, "WAVE");
-  writeAscii(view, 12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, PCM_CHANNELS, true);
-  view.setUint32(24, PCM_SAMPLE_RATE, true);
-  view.setUint32(28, byteRate, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, PCM_BITS_PER_SAMPLE, true);
-  writeAscii(view, 36, "data");
-  view.setUint32(40, pcm.length, true);
-  new Uint8Array(wavBuffer, headerLength).set(pcm);
-
-  return new Blob([wavBuffer], { type: "audio/wav" });
-}
-
-async function transcribePcmAudio(
-  speechConfig: SpeechApiConfig,
-  pcm: Uint8Array,
-): Promise<string> {
-  const formData = new FormData();
-  formData.append("model", speechConfig.model);
-  formData.append("file", pcmToWavBlob(pcm), "voice-reply.wav");
-
-  const response = await fetch(
-    `${normalizeSpeechBaseUrl(speechConfig.baseUrl)}/audio/transcriptions`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${speechConfig.token}`,
-      },
-      body: formData,
-    },
-  );
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new Error(body || `Transcription request failed (${response.status})`);
-  }
-
-  const json = (await response.json()) as TranscriptionResponse;
-  return (json.text || "").trim();
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -970,11 +926,16 @@ function buildVoiceReplyDisplay(state: AppState): DisplayLine[] {
   const isSpeechUnavailable =
     status === VOICE_NOT_CONFIGURED_STATUS ||
     status === VOICE_MIC_UNAVAILABLE_STATUS ||
-    status === VOICE_TRANSCRIPTION_FAILED_STATUS;
-  const isTranscribing = status === "Transcribing...";
+    status === VOICE_TRANSCRIPTION_FAILED_STATUS ||
+    status === VOICE_ENGINE_UNAVAILABLE_STATUS ||
+    status === VOICE_NOT_ENOUGH_MEMORY_STATUS ||
+    status === VOICE_MODEL_DOWNLOAD_NEEDED_STATUS;
+  const isPreparing = isVoicePreparingStatus(status);
+  const isTranscribing = isVoiceTranscribingStatus(status);
   const isSending = status === VOICE_SENDING_STATUS;
   const sendFailed = status === VOICE_SEND_FAILED_STATUS;
-  const isRecording = status === "Listening..." && state.voiceAudioBytes > 0;
+  const isRecording =
+    status === VOICE_LISTENING_STATUS && state.voiceAudioBytes > 0;
 
   lines.push(line(buildHeaderLine(`Voice: ${sender}`, ""), "inverted"));
 
@@ -988,11 +949,13 @@ function buildVoiceReplyDisplay(state: AppState): DisplayLine[] {
           ? "Reply not sent"
           : isVoiceReady
             ? "Review reply"
-        : isSpeechUnavailable
-          ? "Voice unavailable"
-          : isTranscribing
-            ? "Processing audio"
-            : "Listening...",
+            : isSpeechUnavailable
+              ? "Voice unavailable"
+              : isPreparing
+                ? "Prepare speech"
+                : isTranscribing
+                  ? "Processing audio"
+                  : "Listening...",
       "normal",
     ),
     line(truncate(voiceBody, 38), "normal"),
@@ -1012,15 +975,17 @@ function buildVoiceReplyDisplay(state: AppState): DisplayLine[] {
           ? "Click to retry"
           : isVoiceReady
             ? "Click to send"
-        : isSpeechUnavailable
-          ? status === VOICE_NOT_CONFIGURED_STATUS
-            ? "Configure Speech in Settings"
-            : "Click to retry"
-          : isTranscribing
-            ? "Please wait"
-            : isRecording
-              ? "Click when done"
-              : "Speak now",
+            : isSpeechUnavailable
+              ? status === VOICE_NOT_CONFIGURED_STATUS
+                ? "Configure Speech in Settings"
+                : status === VOICE_MODEL_DOWNLOAD_NEEDED_STATUS
+                  ? "Click to download model"
+                  : "Click to retry"
+              : isPreparing || isTranscribing
+                ? "Please wait"
+                : isRecording
+                  ? "Click when done"
+                  : "Speak now",
       "meta",
     ),
   );
@@ -1278,10 +1243,10 @@ function getDemoMessages(): BeeperMessage[] {
 
 export function GlassesUI({
   beeperConfig,
-  speechConfig,
+  speechSettings,
 }: {
   beeperConfig: { baseUrl: string; token: string } | null;
-  speechConfig?: SpeechApiConfig | null;
+  speechSettings?: SpeechSettings;
 }) {
   const [state, setState] = useState<AppState>({
     accounts: [],
@@ -1316,6 +1281,16 @@ export function GlassesUI({
   const isVoiceTranscribingRef = useRef<boolean>(false);
   const isVoiceSendingRef = useRef<boolean>(false);
   const isVoiceCancelledRef = useRef<boolean>(false);
+  const voiceRunIdRef = useRef<number>(0);
+  const voiceAbortRef = useRef<AbortController | null>(null);
+  const voiceTranscriberRef = useRef<SpeechTranscriber | null>(null);
+  const finishVoiceRecordingRef = useRef<
+    ((limitStatus?: string) => Promise<void>) | null
+  >(null);
+  const voiceRecordingLimitRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const speechSettingsRef = useRef<SpeechSettings | undefined>(speechSettings);
   const evenHubUnsubscribeRef = useRef<(() => void) | null>(null);
   const nativeOverlayEventUnsubscribeRef = useRef<(() => void) | null>(null);
   const nativeOverlayScreenRef = useRef<Screen | null>(null);
@@ -1359,6 +1334,10 @@ export function GlassesUI({
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
+  useEffect(() => {
+    speechSettingsRef.current = speechSettings;
+  }, [speechSettings]);
 
   const stopVoiceReply = useCallback(async (cancelled = false) => {
     isVoiceCancelledRef.current = cancelled;
@@ -1415,7 +1394,24 @@ export function GlassesUI({
     }
   }, [stopNativeOverlayEvents]);
 
+  const clearVoiceRecordingLimit = useCallback(() => {
+    if (voiceRecordingLimitRef.current) {
+      clearTimeout(voiceRecordingLimitRef.current);
+      voiceRecordingLimitRef.current = null;
+    }
+  }, []);
+
+  const cancelVoiceOperation = useCallback(() => {
+    voiceRunIdRef.current += 1;
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    isVoiceRecordingRef.current = false;
+    isVoiceTranscribingRef.current = false;
+    clearVoiceRecordingLimit();
+  }, [clearVoiceRecordingLimit]);
+
   const dismissVoiceReply = useCallback(async () => {
+    cancelVoiceOperation();
     await stopVoiceReply(true);
     await hideNativeOverlay();
     setState((s) => ({
@@ -1426,7 +1422,7 @@ export function GlassesUI({
       voiceTranscript: "",
       voiceAudioBytes: 0,
     }));
-  }, [hideNativeOverlay, stopVoiceReply]);
+  }, [cancelVoiceOperation, hideNativeOverlay, stopVoiceReply]);
 
   const submitVoiceReply = useCallback(async () => {
     const transcript = state.voiceTranscript.trim();
@@ -1439,6 +1435,7 @@ export function GlassesUI({
 
     // Start the API request without waiting for native bridge cleanup. Bridge
     // calls can stall inside the Even WebView and previously made Send inert.
+    clearVoiceRecordingLimit();
     void stopVoiceReply(false);
     const sent = await sendMessage(transcript);
 
@@ -1461,14 +1458,11 @@ export function GlassesUI({
     }
 
     isVoiceSendingRef.current = false;
-  }, [hideNativeOverlay, state.voiceTranscript, stopVoiceReply]);
+  }, [clearVoiceRecordingLimit, hideNativeOverlay, state.voiceTranscript, stopVoiceReply]);
 
   const startVoiceReply = useCallback(async () => {
-    if (
-      !speechConfig?.baseUrl ||
-      !speechConfig?.token ||
-      !speechConfig?.model
-    ) {
+    const settings = speechSettingsRef.current;
+    if (!settings) {
       setState((s) => ({
         ...s,
         currentScreen: "voiceReply",
@@ -1476,6 +1470,100 @@ export function GlassesUI({
         voiceTranscript: "",
         voiceAudioBytes: 0,
       }));
+      return;
+    }
+
+    clearVoiceRecordingLimit();
+    voiceAbortRef.current?.abort();
+    voiceRunIdRef.current += 1;
+    const runId = voiceRunIdRef.current;
+    const abortController = new AbortController();
+    voiceAbortRef.current = abortController;
+
+    // Close any capture left over from a previous attempt before restarting.
+    await stopVoiceReply(false);
+    if (voiceRunIdRef.current !== runId) {
+      return;
+    }
+
+    isVoiceCancelledRef.current = false;
+    isVoiceRecordingRef.current = false;
+    isVoiceTranscribingRef.current = false;
+    voiceAudioChunksRef.current = [];
+
+    setState((s) => ({
+      ...s,
+      currentScreen: "voiceReply",
+      voiceStatus:
+        settings.engine === "local"
+          ? VOICE_PREPARING_STATUS
+          : VOICE_LISTENING_STATUS,
+      voiceTranscript: "",
+      voiceAudioBytes: 0,
+    }));
+
+    let transcriber: SpeechTranscriber;
+    try {
+      transcriber = selectSpeechTranscriber(settings);
+      voiceTranscriberRef.current = transcriber;
+    } catch (error) {
+      setState((s) => ({
+        ...s,
+        currentScreen: "voiceReply",
+        voiceStatus: VOICE_NOT_CONFIGURED_STATUS,
+        voiceTranscript: "",
+        voiceAudioBytes: 0,
+      }));
+      return;
+    }
+
+    if (settings.engine === "local") {
+      try {
+        await transcriber.initialize((progress) => {
+          if (voiceRunIdRef.current !== runId) {
+            return;
+          }
+          const percent = Math.round(progress.progress * 100);
+          const nextStatus =
+            progress.phase === "downloading"
+              ? `Downloading model... ${percent}%`
+              : progress.phase === "loading"
+                ? `Loading model... ${percent}%`
+                : VOICE_PREPARING_STATUS;
+          setState((s) =>
+            s.voiceStatus === nextStatus
+              ? s
+              : { ...s, voiceStatus: nextStatus },
+          );
+        }, { signal: abortController.signal });
+      } catch (error) {
+        if (voiceRunIdRef.current !== runId) {
+          return;
+        }
+        const speechError =
+          error instanceof SpeechError ? error : null;
+        const status =
+          speechError?.code === "not-enough-memory"
+            ? VOICE_NOT_ENOUGH_MEMORY_STATUS
+            : speechError?.code === "network" ||
+                speechError?.code === "integrity"
+              ? VOICE_MODEL_DOWNLOAD_NEEDED_STATUS
+              : speechError?.code === "aborted"
+                ? VOICE_PREPARING_STATUS
+                : VOICE_ENGINE_UNAVAILABLE_STATUS;
+        console.warn("[GlassesUI] Speech engine unavailable:", speechError?.code);
+        setState((s) => ({
+          ...s,
+          currentScreen: "voiceReply",
+          voiceStatus: isAbortError(error) ? s.voiceStatus : status,
+          voiceTranscript: "",
+          voiceAudioBytes: 0,
+        }));
+        return;
+      }
+    }
+
+    if (voiceRunIdRef.current !== runId) {
       return;
     }
 
@@ -1491,14 +1579,13 @@ export function GlassesUI({
       return;
     }
 
-    isVoiceCancelledRef.current = false;
     isVoiceRecordingRef.current = true;
-    isVoiceTranscribingRef.current = false;
-    voiceAudioChunksRef.current = [];
+    const maxBytes = maxPcmBytesForSeconds(settings.maxRecordingSeconds);
+
     setState((s) => ({
       ...s,
       currentScreen: "voiceReply",
-      voiceStatus: "Listening...",
+      voiceStatus: VOICE_LISTENING_STATUS,
       voiceTranscript: "",
       voiceAudioBytes: 0,
     }));
@@ -1509,6 +1596,9 @@ export function GlassesUI({
           if (!event.audioEvent || !isVoiceRecordingRef.current) {
             return;
           }
+          if (voiceRunIdRef.current !== runId) {
+            return;
+          }
 
           const pcm = event.audioEvent.audioPcm;
           const pcmLength = pcm?.length || 0;
@@ -1516,13 +1606,32 @@ export function GlassesUI({
             return;
           }
 
-          voiceAudioChunksRef.current.push(new Uint8Array(pcm));
+          const currentBytes = voiceAudioChunksRef.current.reduce(
+            (sum, chunk) => sum + chunk.length,
+            0,
+          );
+          if (currentBytes >= maxBytes) {
+            return;
+          }
+          const remaining = maxBytes - currentBytes;
+          const view = new Uint8Array(pcm);
+          voiceAudioChunksRef.current.push(
+            view.length > remaining ? view.subarray(0, remaining) : view,
+          );
           setState((s) => ({
             ...s,
-            voiceAudioBytes: s.voiceAudioBytes + pcmLength,
+            voiceAudioBytes: s.voiceAudioBytes + Math.min(pcmLength, remaining),
           }));
         },
       );
+
+      voiceRecordingLimitRef.current = setTimeout(() => {
+        voiceRecordingLimitRef.current = null;
+        if (voiceRunIdRef.current !== runId || !isVoiceRecordingRef.current) {
+          return;
+        }
+        void finishVoiceRecordingRef.current?.(VOICE_RECORDING_LIMIT_STATUS);
+      }, settings.maxRecordingSeconds * 1000);
 
       const audioOpened = await bridge.audioControl(true);
       if (!audioOpened) {
@@ -1530,7 +1639,11 @@ export function GlassesUI({
       }
     } catch (e) {
       console.warn("[GlassesUI] Failed to open microphone:", e);
+      clearVoiceRecordingLimit();
       await stopVoiceReply(true);
+      if (voiceRunIdRef.current !== runId) {
+        return;
+      }
       setState((s) => ({
         ...s,
         currentScreen: "voiceReply",
@@ -1539,18 +1652,17 @@ export function GlassesUI({
         voiceAudioBytes: 0,
       }));
     }
-  }, [speechConfig, stopVoiceReply]);
+  }, [clearVoiceRecordingLimit, stopVoiceReply]);
 
-  const finishVoiceRecording = useCallback(async () => {
+  const finishVoiceRecording = useCallback(async (
+    limitStatus?: string,
+  ) => {
     if (isVoiceTranscribingRef.current) {
       return;
     }
 
-    if (
-      !speechConfig?.baseUrl ||
-      !speechConfig?.token ||
-      !speechConfig?.model
-    ) {
+    const settings = speechSettingsRef.current;
+    if (!settings) {
       setState((s) => ({
         ...s,
         currentScreen: "voiceReply",
@@ -1561,53 +1673,105 @@ export function GlassesUI({
       return;
     }
 
+    clearVoiceRecordingLimit();
     isVoiceTranscribingRef.current = true;
+    const runId = voiceRunIdRef.current;
     const audioChunks = voiceAudioChunksRef.current;
+    voiceAudioChunksRef.current = [];
     await stopVoiceReply(false);
 
     if (audioChunks.length === 0) {
       isVoiceTranscribingRef.current = false;
       setState((s) => ({
         ...s,
-        voiceStatus: "No audio captured",
+        voiceStatus: limitStatus ?? VOICE_NO_AUDIO_STATUS,
         voiceTranscript: "",
       }));
       return;
     }
 
+    let transcriber = voiceTranscriberRef.current;
+    if (!transcriber) {
+      try {
+        transcriber = selectSpeechTranscriber(settings);
+        voiceTranscriberRef.current = transcriber;
+        await transcriber.initialize(undefined, {
+          signal: voiceAbortRef.current?.signal,
+        });
+      } catch (error) {
+        isVoiceTranscribingRef.current = false;
+        const status =
+          error instanceof SpeechError && error.code === "not-enough-memory"
+            ? VOICE_NOT_ENOUGH_MEMORY_STATUS
+            : error instanceof SpeechError && error.code === "network"
+              ? VOICE_MODEL_DOWNLOAD_NEEDED_STATUS
+              : VOICE_ENGINE_UNAVAILABLE_STATUS;
+        setState((s) => ({
+          ...s,
+          voiceStatus: status,
+          voiceTranscript: "",
+        }));
+        return;
+      }
+    }
+
     setState((s) => ({
       ...s,
-      voiceStatus: "Transcribing...",
+      voiceStatus:
+        settings.engine === "local"
+          ? VOICE_TRANSCRIBING_LOCAL_STATUS
+          : VOICE_TRANSCRIBING_REMOTE_STATUS,
       voiceTranscript: "",
     }));
 
     try {
-      const transcript = await transcribePcmAudio(
-        speechConfig,
+      const transcript = await transcriber.transcribe(
         mergeAudioChunks(audioChunks),
+        {
+          language: settings.language,
+          signal: voiceAbortRef.current?.signal,
+        },
       );
-      if (isVoiceCancelledRef.current) {
+      if (voiceRunIdRef.current !== runId || isVoiceCancelledRef.current) {
         return;
       }
 
       setState((s) => ({
         ...s,
-        voiceStatus: transcript ? "Ready to send" : "No speech detected",
+        voiceStatus: transcript ? VOICE_READY_STATUS : VOICE_NO_SPEECH_STATUS,
         voiceTranscript: transcript,
       }));
     } catch (e) {
-      console.warn("[GlassesUI] Failed to transcribe voice reply:", e);
-      if (!isVoiceCancelledRef.current) {
-        setState((s) => ({
-          ...s,
-          voiceStatus: VOICE_TRANSCRIPTION_FAILED_STATUS,
-          voiceTranscript: "",
-        }));
+      const aborted = isAbortError(e) || voiceRunIdRef.current !== runId;
+      if (aborted) {
+        return;
       }
+      console.warn("[GlassesUI] Failed to transcribe voice reply:", e);
+      const status =
+        e instanceof SpeechError && e.code === "not-enough-memory"
+          ? VOICE_NOT_ENOUGH_MEMORY_STATUS
+          : e instanceof SpeechError && e.code === "empty-audio"
+            ? VOICE_NO_SPEECH_STATUS
+            : e instanceof SpeechError && e.code === "network"
+              ? VOICE_MODEL_DOWNLOAD_NEEDED_STATUS
+              : VOICE_TRANSCRIPTION_FAILED_STATUS;
+      setState((s) => ({
+        ...s,
+        voiceStatus: status,
+        voiceTranscript: "",
+      }));
     } finally {
-      isVoiceTranscribingRef.current = false;
+      if (voiceRunIdRef.current === runId) {
+        isVoiceTranscribingRef.current = false;
+      }
     }
-  }, [speechConfig, stopVoiceReply]);
+  }, [clearVoiceRecordingLimit, stopVoiceReply]);
+
+  // Auto-finish uses the latest callback without re-creating the recording
+  // timer closure on every render.
+  useEffect(() => {
+    finishVoiceRecordingRef.current = finishVoiceRecording;
+  }, [finishVoiceRecording]);
 
   const handleVoiceReplySelect = useCallback(() => {
     const currentState = stateRef.current;
@@ -1623,8 +1787,9 @@ export function GlassesUI({
 
     if (
       currentState.voiceStatus &&
-      currentState.voiceStatus !== VOICE_NOT_CONFIGURED_STATUS &&
-      currentState.voiceStatus !== "Transcribing..."
+      !isVoicePreparingStatus(currentState.voiceStatus) &&
+      !isVoiceTranscribingStatus(currentState.voiceStatus) &&
+      currentState.voiceStatus !== VOICE_NOT_CONFIGURED_STATUS
     ) {
       void startVoiceReply();
     }
@@ -2228,9 +2393,10 @@ export function GlassesUI({
 
   useEffect(() => {
     return () => {
-      stopVoiceReply(true);
+      cancelVoiceOperation();
+      void stopVoiceReply(true);
     };
-  }, [stopVoiceReply]);
+  }, [cancelVoiceOperation, stopVoiceReply]);
 
   useEffect(() => {
     if (state.currentScreen !== "messageDetail") {
@@ -2740,7 +2906,7 @@ export function GlassesUI({
     if (beeper && selectedChat) {
       try {
         await beeper.sendMessage(selectedChat, { text });
-        console.log("[GlassesUI] Message sent, reloading messages:", text);
+        console.log("[GlassesUI] Message sent, reloading conversation");
 
         // Set suppress flag to prevent WebSocket from triggering another loadMessages
         suppressReloadRef.current = true;
@@ -2761,7 +2927,7 @@ export function GlassesUI({
         return false;
       }
     } else {
-      console.log("[GlassesUI] Would send:", text);
+      console.log("[GlassesUI] No Beeper chat selected; skipping send");
       return false;
     }
   }

@@ -1438,3 +1438,27 @@ body {
   color: var(--color-tc-2nd);
   flex-shrink: 0;
 }
+
+/* Speech settings */
+.selectInput {
+  width: 100%;
+  padding: 0.75rem;
+  border: 1px solid var(--color-bc-4th);
+  border-radius: 0.5rem;
+  background: var(--color-bc-1st);
+  color: var(--color-tc-1st);
+  font-size: 1rem;
+}
+
+.selectInput:focus {
+  outline: none;
+  border-color: var(--color-tc-1st);
+}
+
+.speechFacts {
+  margin: 0 0 1rem;
+  padding-left: 1.1rem;
+  color: var(--color-tc-2nd);
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
