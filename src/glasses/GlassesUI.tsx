@@ -165,6 +165,7 @@ const messageMediaImageCache = new Map<string, Uint8Array>();
 const failedMessageMediaImageUrls = new Set<string>();
 /** Token for the active Beeper connection, used to download images. */
 let currentBeeperToken: string | null = null;
+let currentBeeperBaseUrl: string | undefined;
 
 // ═══════════════════════════════════════════════════════════════
 // PERSISTENCE (Using Even SDK Storage)
@@ -446,7 +447,7 @@ async function loadMessageMediaImageBytes(url: string): Promise<Uint8Array> {
   }
 
   try {
-    const source = await loadBeeperImageObjectUrl(url, currentBeeperToken);
+    const source = await loadBeeperImageObjectUrl(url, currentBeeperToken, currentBeeperBaseUrl);
     const img = await loadImageElement(source);
     if (!img.naturalWidth || !img.naturalHeight) {
       throw new Error("Image decoded without dimensions");
@@ -896,6 +897,7 @@ export function GlassesUI({
   // Images need the bearer token and cannot travel in an <img> request.
   useEffect(() => {
     currentBeeperToken = beeperConfig?.token ?? null;
+    currentBeeperBaseUrl = beeperConfig?.baseUrl;
     if (!beeperConfig?.token) {
       clearBeeperImageCache();
     }
@@ -2486,7 +2488,7 @@ export function GlassesUI({
       // Real Beeper avatars arrive as URLs; platform ids draw the disc.
       if (/^(https?:|data:|blob:)/i.test(key)) {
         try {
-          const source = await loadBeeperImageObjectUrl(key, currentBeeperToken);
+          const source = await loadBeeperImageObjectUrl(key, currentBeeperToken, currentBeeperBaseUrl);
           const bytes = await getImageAvatarPng(source);
           return new Uint8Array(bytes);
         } catch (e) {

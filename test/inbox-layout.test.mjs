@@ -4,7 +4,9 @@ import test from "node:test";
 const layout = await import("../src/glasses/inboxLayout.ts");
 const { describeChatPreview } = await import("../src/utils/chatPreview.ts");
 const { normalizeChat } = await import("../src/services/beeperClient.ts");
-const { buildBeeperAssetUrl } = await import("../src/utils/beeperAssets.ts");
+const { buildBeeperAssetUrl, isBeeperOwnedUrl } = await import(
+  "../src/utils/beeperAssets.ts",
+);
 
 const {
   alignRow,
@@ -454,4 +456,14 @@ test("asset URLs route mxc, local files and http through the API", () => {
     "https://cdn.example.com/a.png",
   );
   assert.equal(buildBeeperAssetUrl(base, ""), "");
+});
+
+test("the bearer token never leaves the Beeper origin", () => {
+  const base = "http://localhost:23373";
+  assert.equal(isBeeperOwnedUrl(`${base}/v1/assets/serve?url=x`, base), true);
+  assert.equal(isBeeperOwnedUrl("https://cdn.example.com/a.png", base), false);
+  assert.equal(
+    isBeeperOwnedUrl("http://localhost:23373.evil.test/a.png", base),
+    false,
+  );
 });

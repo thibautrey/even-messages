@@ -26,6 +26,7 @@ import styles from "./DevModeUI.module.css";
 function useBeeperImageUrl(
   assetUrl: string | null | undefined,
   token: string | null | undefined,
+  baseUrl?: string,
 ): string | null {
   const [resolved, setResolved] = useState<string | null>(null);
 
@@ -34,7 +35,7 @@ function useBeeperImageUrl(
     setResolved(null);
     if (!assetUrl || !token) return;
 
-    loadBeeperImageObjectUrl(assetUrl, token)
+    loadBeeperImageObjectUrl(assetUrl, token ?? null, baseUrl)
       .then((objectUrl) => {
         if (!cancelled) setResolved(objectUrl);
       })
@@ -48,7 +49,7 @@ function useBeeperImageUrl(
     return () => {
       cancelled = true;
     };
-  }, [assetUrl, token]);
+  }, [assetUrl, token, baseUrl]);
 
   return resolved;
 }
@@ -71,7 +72,7 @@ function ChatAvatar({
     )?.imgURL ||
     null;
   const assetUrl = raw && baseUrl ? buildBeeperAssetUrl(baseUrl, raw) : null;
-  const resolved = useBeeperImageUrl(assetUrl, token);
+  const resolved = useBeeperImageUrl(assetUrl, token, baseUrl);
 
   if (resolved) {
     return (
@@ -88,8 +89,16 @@ function ChatAvatar({
   return <PlatformIcon platformId={chat.accountID} size={Math.round(size * 0.5)} />;
 }
 
-function MessageMedia({ assetUrl, token }: { assetUrl: string; token?: string }) {
-  const resolved = useBeeperImageUrl(assetUrl, token);
+function MessageMedia({
+  assetUrl,
+  token,
+  baseUrl,
+}: {
+  assetUrl: string;
+  token?: string;
+  baseUrl?: string;
+}) {
+  const resolved = useBeeperImageUrl(assetUrl, token, baseUrl);
   if (!resolved) {
     return <p className={styles.content}>[Image]</p>;
   }
@@ -1773,6 +1782,7 @@ function MessagesView({
                         <MessageMedia
                           assetUrl={content.replace("::image:", "")}
                           token={apiConfig?.token ?? undefined}
+                          baseUrl={apiConfig?.baseUrl}
                         />
                       ) : (
                         <p className={styles.content}>{content}</p>

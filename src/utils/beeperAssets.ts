@@ -45,10 +45,25 @@ export function buildBeeperAssetUrl(baseUrl: string, assetUrl: string): string {
 const objectUrlCache = new Map<string, string>();
 const inFlight = new Map<string, Promise<string>>();
 
+/**
+ * True when the token may be attached: same origin as the Beeper API.
+ * External http(s) images are fetched without credentials.
+ */
+export function isBeeperOwnedUrl(url: string, baseUrl?: string): boolean {
+  try {
+    const target = new URL(url, normalizeBeeperBaseUrl(baseUrl));
+    const api = new URL(normalizeBeeperBaseUrl(baseUrl));
+    return target.origin === api.origin;
+  } catch {
+    return false;
+  }
+}
+
 /** Download an image with the bearer token and cache its blob URL. */
 export async function loadBeeperImageObjectUrl(
   url: string,
   token: string | null,
+  baseUrl?: string,
 ): Promise<string> {
   if (!url) throw new Error("Empty image URL");
   if (url.startsWith("data:") || url.startsWith("blob:")) return url;
@@ -59,10 +74,13 @@ export async function loadBeeperImageObjectUrl(
   const pending = inFlight.get(url);
   if (pending) return pending;
 
+  const owned = isBeeperOwnedUrl(url, baseUrl);
+  const sendToken = Boolean(token) && owned;
+
   const request = (async () => {
-    if (!token) throw new Error("Beeper token unavailable");
+    if (owned && !token) throw new Error("Beeper token unavailable");
     const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: sendToken ? { Authorization: `Bearer ${token}` } : undefined,
     });
     if (!response.ok) {
       throw new Error(`Failed to fetch image (${response.status})`);
