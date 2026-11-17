@@ -2,6 +2,7 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
 import App from './App'
+import { LensPreview } from './dev/lensPreview'
 import './styles/variables.css'
 
 // Global error handler for development
@@ -15,12 +16,25 @@ window.addEventListener('unhandledrejection', (event) => {
 
 const root = document.getElementById('root')
 
+// Dev-only glasses preview: /?lens-preview=inbox|thread|reply
+const lensPreview = new URLSearchParams(window.location.search).get(
+  'lens-preview',
+)
+const lensMode =
+  lensPreview === 'inbox' || lensPreview === 'thread' || lensPreview === 'reply'
+    ? lensPreview
+    : null
+
 if (root) {
   ReactDOM.createRoot(root).render(
     <React.StrictMode>
-      <BrowserRouter>
-        <App />
-      </BrowserRouter>
+      {lensMode ? (
+        <LensPreview mode={lensMode} />
+      ) : (
+        <BrowserRouter>
+          <App />
+        </BrowserRouter>
+      )}
     </React.StrictMode>
   )
 }

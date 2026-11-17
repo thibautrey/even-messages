@@ -12,21 +12,16 @@ import {
   BeeperMessage,
   formatMessageText,
 } from "../services/beeperClient";
-import { DisplayLine, GlassAction, GlassNavState } from "even-toolkit/types";
+import { GlassAction, GlassNavState } from "even-toolkit/types";
 import {
   activateKeepAlive,
   deactivateKeepAlive,
 } from "even-toolkit/keep-alive";
 import { mapGlassEvent } from "even-toolkit/action-map";
-import { buildStaticActionBar } from "even-toolkit/action-bar";
 import { bindKeyboard } from "even-toolkit/keyboard";
 import { useCallback, useEffect, useState, useRef } from "react";
 
-import { buildHeaderLine } from "even-toolkit/text-utils";
-import { line } from "even-toolkit/types";
-import { useGlasses } from "even-toolkit/useGlasses";
 import {
-  CreateStartUpPageContainer,
   waitForEvenAppBridge,
   type EvenAppBridge,
   type EvenHubEvent,
@@ -38,15 +33,20 @@ import {
   TextContainerProperty,
   TextContainerUpgrade,
 } from "@evenrealities/even_hub_sdk";
-import { getServiceIcon } from "./platformIcons";
 import {
-  getChatIconStripPng,
+  getPlatformAvatarPng,
   pngDataUrlToBytes,
-  CHAT_ICON_X,
-  CHAT_ICON_START_Y,
-  CHAT_ICON_WIDTH,
-  CHAT_ROW_HEIGHT,
 } from "./platformImages";
+import {
+  auditPage,
+  buildInboxPage,
+  buildThreadPage,
+  getPlatformTag,
+  type InboxModel,
+  type PageSpec,
+  type ThreadModel,
+} from "./inboxLayout";
+import { PageSender } from "./pageRenderer";
 import type { SpeechApiConfig } from "../services";
 
 // ═══════════════════════════════════════════════════════════════
@@ -56,11 +56,8 @@ import type { SpeechApiConfig } from "../services";
 // Even G2: 576px wide, ~288px tall
 // Font: 22px Courier New monospace (~12px per char)
 // Visible width: ~48 chars, but leaving padding, use 40 chars
-const MAX_VISIBLE_ITEMS = 8; // Max items visible on screen
 const DISPLAY_WIDTH = 60; // Max characters per line
 const DISPLAY_LINES = 8; // Max lines on Even G2 display (288px / ~40px per line)
-const STICKY_FOOTER_LINES = 2; // separator + bottom action/menu line
-const SEPARATOR_LINE = "----------------------------------------"; // 40 dashes
 const GLASSES_DISPLAY_WIDTH = 576;
 const GLASSES_DISPLAY_HEIGHT = 288;
 const MESSAGE_MEDIA_IMAGE_WIDTH = 200;
@@ -69,19 +66,9 @@ const MESSAGE_MEDIA_IMAGE_X = Math.floor(
   (GLASSES_DISPLAY_WIDTH - MESSAGE_MEDIA_IMAGE_WIDTH) / 2,
 );
 const MESSAGE_MEDIA_IMAGE_Y = 0;
-const CHAT_TEXT_PREFIX = "    ";
-const ENABLE_CUSTOM_GLASSES_RENDERER = false;
-const STARTUP_DELAY_MS = 1200; // Brief delay so OS registers the startup render
 const DEFAULT_BEEPER_BASE_URL = "http://localhost:23373";
-
-const BASE_PAGE_CONTAINER = {
-  OVERLAY_ID: 1,
-  OVERLAY_NAME: "overlay",
-  TEXT_ID: 2,
-  TEXT_NAME: "main-text",
-  CHAT_IMAGE_ID: 3,
-  CHAT_IMAGE_NAME: "chat-icons",
-} as const;
+/** Chats pulled per inbox refresh (API allows 1-200, default 25). */
+const CHAT_LIST_LIMIT = 50;
 
 // Storage key for persisting state (using Even SDK storage)
 const STORAGE_KEY = "even-messages-state";
@@ -106,13 +93,6 @@ async function getBridge(): Promise<EvenAppBridge | null> {
     return null;
   }
 }
-
-// ASCII indicators (safe for glasses font)
-const ICONS = {
-  SELECTED: ">",
-  BACK: "<",
-  UNREAD: "[!",
-};
 
 // Quick reply presets (2 columns x 4 rows = 8 replies)
 const QUICK_REPLIES = [
@@ -235,16 +215,17 @@ function stripUnsupportedChars(text: string): string {
     .replace(/[\u{1F700}-\u{1F77F}]/gu, ""); // Alchemical symbols
 }
 
-// Helper: create a separator line (using meta style so text renders)
-function sep(): DisplayLine {
-  return line(SEPARATOR_LINE, "meta");
-}
-
 // ═══════════════════════════════════════════════════════════════
 // TYPES
 // ═══════════════════════════════════════════════════════════════
 
-type Screen = "startup" | "accounts" | "chats" | "messages" | "quickReply" | "voiceReply" | "messageDetail";
+type Screen =
+  | "startup"
+  | "chats"
+  | "messages"
+  | "quickReply"
+  | "voiceReply"
+  | "messageDetail";
 
 interface AppState {
   accounts: BeeperAccount[];
@@ -283,11 +264,6 @@ const DEMO_MODE_WINDOW_MS = 1000;
 
 // Glasses display is ~40 chars wide at default font
 
-function padRight(text: string, len: number): string {
-  while (text.length < len) text += " ";
-  return text.slice(0, len);
-}
-
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
   return text.slice(0, max - 2) + "..";
@@ -310,22 +286,60 @@ function truncateName(text: string, max: number): string {
   return result.slice(0, max);
 }
 
-// Convert ASCII to fullwidth for consistent rendering on G2 proportional font.
-// The glasses firmware uses a proportional font where ASCII characters have
-// varying widths. CJK fullwidth characters are all the same width, so
-// converting display text ensures column alignment works correctly.
-// See: https://github.com/nickustinov/even-g2-notes/blob/main/docs/display.md
-function toFullwidth(str: string): string {
-  return str.replace(/[\x20-\x7E]/g, (ch) =>
-    ch === " " ? "\u3000" : String.fromCharCode(ch.charCodeAt(0) + 0xfee0),
-  );
+// Calculate the scroll position to show maximum messages while keeping the bottom visible
+/**
+ * Inbox preview for a chat: last message text, media placeholder or a
+ * neutral fallback. Kept short because the card clamps it to one column row.
+ */
+function getChatPreviewText(chat: BeeperChat): string {
+  const preview = chat.preview;
+  if (!preview) return "No messages yet";
+  const text = (preview.text || "").replace(/\s+/g, " ").trim();
+  if (text) {
+    return preview.isSender ? `You: ${text}` : text;
+  }
+  const type = (preview.type || "").toUpperCase();
+  if (preview.hasAttachment || type) {
+    switch (type) {
+      case "IMAGE":
+      case "STICKER":
+      case "VIDEO":
+        return "[Photo]";
+      case "VOICE":
+      case "AUDIO":
+        return "[Voice note]";
+      case "FILE":
+        return "[File]";
+      case "LOCATION":
+        return "[Location]";
+      default:
+        if (preview.hasAttachment) return "[Attachment]";
+    }
+  }
+  return "No messages yet";
 }
 
-// Calculate the scroll position to show maximum messages while keeping the bottom visible
-function getMessagePreview(msg: BeeperMessage): string {
-  const content = stripUnsupportedChars(formatMessageText(msg));
-  // Flatten newlines for single-line preview
-  return content.replace(/\r\n/g, " ").replace(/\n/g, " ").replace(/\r/g, " ");
+/** Bubble body for a thread message (media placeholders included). */
+function buildThreadBody(message: BeeperMessage): string {
+  const text = stripUnsupportedChars(formatMessageText(message)).trim();
+  if (text && text !== "[media]") return text;
+  const type = String(message.type || "").toUpperCase();
+  switch (type) {
+    case "IMAGE":
+    case "STICKER":
+      return "[Photo]";
+    case "VIDEO":
+      return "[Video]";
+    case "VOICE":
+    case "AUDIO":
+      return "[Voice note]";
+    case "FILE":
+      return "[File]";
+    case "LOCATION":
+      return "[Location]";
+    default:
+      return text || "[Media]";
+  }
 }
 
 // Word-wrap text to fit within maxWidth, breaking words as needed
@@ -336,20 +350,6 @@ function formatTime(timestamp: string): string {
       minute: "2-digit",
     })
     .slice(0, 5);
-}
-
-function getVisibleChatWindow(
-  chats: BeeperChat[],
-  highlightedIdx: number,
-): { start: number; visible: BeeperChat[] } {
-  const maxItems = MAX_VISIBLE_ITEMS - 2; // Leave room for header and action bar
-  const maxStart = Math.max(0, chats.length - maxItems);
-  const start = Math.max(0, Math.min(maxStart, highlightedIdx - 1));
-
-  return {
-    start,
-    visible: chats.slice(start, start + maxItems),
-  };
 }
 
 function wrapText(text: string, maxWidth: number): string[] {
@@ -523,40 +523,19 @@ async function loadMessageMediaImageBytes(url: string): Promise<Uint8Array> {
   }
 }
 
-function buildGlassesText(lines: DisplayLine[]): string {
-  const text = lines
-    .map((entry) => {
-      if (entry.style === "separator") {
-        return "─".repeat(44);
-      }
-      if (entry.style === "inverted" || entry.inverted) {
-        return `▶ ${entry.text}`;
-      }
-      return `  ${entry.text}`;
-    })
-    .join("\n");
-  // Convert to fullwidth so the proportional G2 font renders all display
-  // characters at a uniform width. This keeps manually-padded columns aligned.
-  return toFullwidth(text);
-}
-
 function getMaxIndex(state: AppState): number {
   switch (state.currentScreen) {
     case "startup":
       return 0;
-    case "accounts": {
-      const uniqueAccounts = new Set(state.accounts.map((a) => a.accountID));
-      return Math.max(0, uniqueAccounts.size); // +1 for "All Chats" at index 0
-    }
     case "chats":
-      return Math.max(0, state.chats.length);
-        case "messages":
-          return Math.max(0, state.messages.length - 1);
-        case "quickReply":
-          return Math.max(0, QUICK_REPLIES.length - 1);
-        case "voiceReply":
-        case "messageDetail":
-          return 0;
+      return Math.max(0, state.chats.length - 1);
+    case "messages":
+      return Math.max(0, state.messages.length - 1);
+    case "quickReply":
+      return Math.max(0, QUICK_REPLIES.length - 1);
+    case "voiceReply":
+    case "messageDetail":
+      return 0;
   }
 }
 
@@ -639,410 +618,6 @@ async function transcribePcmAudio(
 // ═══════════════════════════════════════════════════════════════
 // DISPLAY BUILDERS
 // ═══════════════════════════════════════════════════════════════
-
-function buildAccountsDisplay(
-  state: AppState,
-  highlightedIdx: number,
-): DisplayLine[] {
-  const lines: DisplayLine[] = [];
-
-  // Header: "Message Lens" + time (+ DEMO indicator if active)
-  const time = new Date().toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  const title = state.demoMode ? "Lens [DEMO]" : "Message Lens";
-  lines.push(line(buildHeaderLine(title, time), "inverted"));
-
-  // "All Chats" option
-  const allSelected = highlightedIdx === 0;
-  lines.push(
-    line(
-      `${allSelected ? ICONS.SELECTED : " "} * All Chats`,
-      allSelected ? "inverted" : "normal",
-    ),
-  );
-
-  // Unique accounts
-  const seen = new Set<string>();
-  let itemIdx = 1; // Start at 1 since 0 is "All Chats"
-
-  state.accounts.forEach((a) => {
-    if (!seen.has(a.accountID)) {
-      seen.add(a.accountID);
-      const isSelected = highlightedIdx === itemIdx;
-      const icon = getServiceIcon(a.accountID);
-      const name = a.user.fullName || a.user.username || "Unknown";
-
-      // Full width line
-      const lineText = `${isSelected ? ICONS.SELECTED : " "} ${icon} ${padRight(truncateName(name, 28), 28)}`;
-      lines.push(line(lineText, isSelected ? "inverted" : "normal"));
-      itemIdx++;
-    }
-  });
-
-  lines.push(sep());
-  lines.push(line(buildStaticActionBar(["Select"], -1), "meta"));
-
-  return lines;
-}
-
-function buildChatsDisplay(
-  state: AppState,
-  highlightedIdx: number,
-): DisplayLine[] {
-  const lines: DisplayLine[] = [];
-
-  // Header with back + account name + count
-  const accountName = state.selectedAccount
-    ? state.accounts.find((a) => a.accountID === state.selectedAccount)?.user
-        .fullName || "Chats"
-    : "All Platforms";
-  lines.push(
-    line(
-      buildHeaderLine(
-        `${ICONS.BACK} ${truncate(accountName, 20)}`,
-        `${state.chats.length}`,
-      ),
-      "inverted",
-    ),
-  );
-
-  if (state.isLoading) {
-    // Show loading indicator
-    lines.push(line("Loading...", "normal"));
-    lines.push(line("", "normal"));
-    lines.push(line("", "normal"));
-    lines.push(line("", "normal"));
-  } else if (state.setupRequired) {
-    lines.push(line("Open the app on", "normal"));
-    lines.push(line("your phone to", "normal"));
-    lines.push(line("configure it.", "normal"));
-  } else if (state.chats.length === 0) {
-    lines.push(line("No chats found", "normal"));
-  } else {
-    const { start, visible } = getVisibleChatWindow(
-      state.chats,
-      highlightedIdx,
-    );
-
-    visible.forEach((chat, idx) => {
-      const globalIdx = start + idx;
-      const isSelected = globalIdx === highlightedIdx;
-
-      // Format: > Contact Name..............[!2]
-      const name = truncateName(chat.title, 24);
-      const namePadded = padRight(name, 24);
-      const suffix =
-        chat.unreadCount > 0 ? `${ICONS.UNREAD}${chat.unreadCount}]` : "";
-      const suffixPadded = padRight(suffix, 6);
-
-      const lineText = `${isSelected ? ICONS.SELECTED : " "} ${CHAT_TEXT_PREFIX}${namePadded}${suffixPadded}`;
-      lines.push(line(lineText, isSelected ? "inverted" : "normal"));
-    });
-  }
-
-  lines.push(sep());
-
-  // Show current position in list
-  const posText = state.isLoading
-    ? ""
-    : `${highlightedIdx + 1}/${state.chats.length}`;
-  lines.push(
-    line(
-      buildStaticActionBar(["Back"], -1) + (posText ? "  " + posText : ""),
-      "meta",
-    ),
-  );
-
-  return lines;
-}
-
-function buildMessagesDisplay(
-  state: AppState,
-  _highlightedIdx: number,
-): DisplayLine[] {
-  const lines: DisplayLine[] = [];
-
-  // Header with back + chat name
-  const chat = state.chats.find((c) => c.id === state.selectedChat);
-  const chatName = chat ? truncateName(chat.title, 20) : "Messages";
-  lines.push(
-    line(buildHeaderLine(`${ICONS.BACK} ${chatName}`, ""), "inverted"),
-  );
-
-  // Show loading indicator if loading
-  if (state.isLoading) {
-    lines.push(line("Loading messages...", "normal"));
-    if (state.messageLoadingTimedOut) {
-      lines.push(line("", "normal"));
-      lines.push(line("Open the app on", "normal"));
-      lines.push(line("your phone to", "normal"));
-      lines.push(line("configure it.", "normal"));
-    } else {
-      lines.push(line("", "normal"));
-      lines.push(line("", "normal"));
-      lines.push(line("", "normal"));
-      lines.push(line("", "normal"));
-    }
-    lines.push(sep());
-    lines.push(line(buildStaticActionBar(["Back"], 0), "meta"));
-    return lines;
-  }
-
-  if (state.messageLoadFailed || state.setupRequired) {
-    lines.push(line("", "normal"));
-    lines.push(line("Open the app on", "normal"));
-    lines.push(line("your phone to", "normal"));
-    lines.push(line("configure it.", "normal"));
-    lines.push(sep());
-    lines.push(line(buildStaticActionBar(["Back"], 0), "meta"));
-    return lines;
-  }
-
-  // Calculate scroll window
-  const totalMessages = state.messages.length;
-  const maxScroll = Math.max(0, totalMessages - 1);
-  const selectedIdx = Math.min(state.messageScrollOffset, maxScroll);
-
-  // Visible window: keep selected message in view
-  const maxItems = DISPLAY_LINES - 3; // header, separator, action bar
-  const maxStart = Math.max(0, totalMessages - maxItems);
-  const start = Math.max(0, Math.min(maxStart, selectedIdx - 1));
-  const visibleMessages = state.messages.slice(start, start + maxItems);
-  const end = start + visibleMessages.length;
-
-  // Indicator if more messages above
-  if (start > 0) {
-    lines.push(line("          ▲", "meta"));
-  }
-
-  // Render message list with cursor on selected message
-  if (totalMessages === 0) {
-    lines.push(line("No messages yet - send one!", "normal"));
-  } else {
-    visibleMessages.forEach((msg, idx) => {
-      const globalIdx = start + idx;
-      const isSelected = globalIdx === selectedIdx;
-      const time = formatTime(msg.timestamp);
-      const sender = msg.isSender
-        ? ">"
-        : truncateName(msg.senderName || "?", 8);
-      const prefix = `[${time}] ${sender}: `;
-      const preview = truncate(
-        getMessagePreview(msg),
-        DISPLAY_WIDTH - prefix.length - 2,
-      ); // -2 for cursor + space
-      const lineText = `${isSelected ? ICONS.SELECTED : " "} ${prefix}${preview}`;
-      lines.push(line(lineText, isSelected ? "inverted" : "normal"));
-    });
-  }
-
-  // Indicator if more messages below
-  if (end < totalMessages) {
-    lines.push(line("          ▼", "meta"));
-  }
-
-  lines.push(sep());
-
-  // Action bar with position info
-  const posText = totalMessages > 0 ? `${selectedIdx + 1}/${totalMessages}` : "";
-  lines.push(
-    line(
-      buildStaticActionBar(["Back"], -1) + (posText ? "  " + posText : ""),
-      "meta",
-    ),
-  );
-
-  return lines;
-}
-
-function buildMessageDetailDisplay(
-  state: AppState,
-  imageStatus: MessageDetailImageStatus,
-): DisplayLine[] {
-  const lines: DisplayLine[] = [];
-  const msg = state.messages[state.selectedMessageIndex];
-
-  if (!msg) {
-    lines.push(line(buildHeaderLine("Message", ""), "inverted"));
-    lines.push(line("Message unavailable", "normal"));
-    lines.push(line("", "normal"));
-    lines.push(line("", "normal"));
-    lines.push(line("", "normal"));
-    lines.push(line("", "normal"));
-    lines.push(sep());
-    lines.push(line("Click: Reply  Double: Back", "meta"));
-    return lines;
-  }
-
-  const sender = truncateName(msg.senderName || msg.senderID || "Unknown", 20);
-  const time = formatTime(msg.timestamp);
-  const wrappedBody = getMessageDetailWrappedBody(msg);
-  const hasLoadedImage = imageStatus === "loaded";
-  const availableBodyLines = hasLoadedImage
-    ? 2
-    : Math.max(0, DISPLAY_LINES - 4);
-  const maxScroll = Math.max(0, wrappedBody.length - availableBodyLines);
-  const scrollOffset = Math.min(state.messageDetailScrollOffset, maxScroll);
-  const visibleBody = wrappedBody.slice(
-    scrollOffset,
-    scrollOffset + availableBodyLines,
-  );
-
-  lines.push(line(buildHeaderLine(sender, time), "inverted"));
-  if (imageStatus === "loading") {
-    lines.push(line("Loading image...", "meta"));
-  } else if (imageStatus === "failed") {
-    lines.push(line("Image unavailable", "meta"));
-  }
-  lines.push(...visibleBody.map((entry) => line(entry, "normal")));
-  while (lines.length < DISPLAY_LINES - 3) {
-    lines.push(line("", "normal"));
-  }
-  const indicator =
-    maxScroll > 0
-      ? `${scrollOffset > 0 ? "▲ " : ""}${maxScroll > scrollOffset ? "▼ " : ""}${Math.min(scrollOffset + availableBodyLines, wrappedBody.length)}/${wrappedBody.length}`
-      : `${wrappedBody.length}/${wrappedBody.length}`;
-  lines.push(line(indicator, "meta"));
-
-  lines.push(sep());
-  lines.push(line("Click: Reply  Double: Back", "meta"));
-
-  return lines;
-}
-
-function buildQuickReplyDisplay(
-  state: AppState,
-  highlightedIdx: number,
-): DisplayLine[] {
-  const lines: DisplayLine[] = [];
-
-  const msg = state.messages[state.selectedMessageIndex];
-  const sender = msg
-    ? truncateName(msg.senderName || "Unknown", 16)
-    : "Unknown";
-  lines.push(line(buildHeaderLine(`Reply: ${sender}`, ""), "inverted"));
-
-  const selectedReply =
-    QUICK_REPLIES[Math.min(highlightedIdx, QUICK_REPLIES.length - 1)] || "";
-  const availableReplyRows = Math.max(
-    0,
-    DISPLAY_LINES - 1 - STICKY_FOOTER_LINES,
-  );
-  const optionLines: DisplayLine[] = QUICK_REPLIES.map((reply, idx) => {
-    const isSelected = idx === highlightedIdx;
-    const prefix = isSelected ? ICONS.SELECTED : " ";
-    return line(
-      `${prefix} ${truncate(reply, 34)}`,
-      isSelected ? "inverted" : "normal",
-    );
-  });
-
-  const visibleCount = Math.min(optionLines.length, availableReplyRows);
-  const windowStart = Math.max(
-    0,
-    Math.min(
-      highlightedIdx - Math.floor(visibleCount / 2),
-      Math.max(0, optionLines.length - visibleCount),
-    ),
-  );
-
-  lines.push(...optionLines.slice(windowStart, windowStart + visibleCount));
-  lines.push(sep());
-  const footerLabel =
-    selectedReply === "Voice"
-      ? "Click to speak"
-      : `Send : ${truncate(selectedReply, 34)}`;
-  lines.push(line(footerLabel, "meta"));
-
-  return lines;
-}
-
-function buildVoiceReplyDisplay(state: AppState): DisplayLine[] {
-  const lines: DisplayLine[] = [];
-  const msg = state.messages[state.selectedMessageIndex];
-  const sender = msg
-    ? truncateName(msg.senderName || "Unknown", 16)
-    : "Unknown";
-  const status = state.voiceStatus || "Speak now";
-  const isVoiceReady = state.voiceTranscript.trim().length > 0;
-  const isSpeechUnavailable =
-    status === VOICE_NOT_CONFIGURED_STATUS ||
-    status === VOICE_MIC_UNAVAILABLE_STATUS ||
-    status === VOICE_TRANSCRIPTION_FAILED_STATUS;
-  const isTranscribing = status === "Transcribing...";
-  const isSending = status === VOICE_SENDING_STATUS;
-  const sendFailed = status === VOICE_SEND_FAILED_STATUS;
-  const isRecording = status === "Listening..." && state.voiceAudioBytes > 0;
-
-  lines.push(line(buildHeaderLine(`Voice: ${sender}`, ""), "inverted"));
-
-  const voiceBody =
-    isSending || sendFailed ? status : state.voiceTranscript || status;
-  const bodyLines = [
-    line(
-      isSending
-        ? "Sending reply"
-        : sendFailed
-          ? "Reply not sent"
-          : isVoiceReady
-            ? "Review reply"
-        : isSpeechUnavailable
-          ? "Voice unavailable"
-          : isTranscribing
-            ? "Processing audio"
-            : "Listening...",
-      "normal",
-    ),
-    line(truncate(voiceBody, 38), "normal"),
-  ];
-  const availableBodyLines = Math.max(
-    0,
-    DISPLAY_LINES - 1 - STICKY_FOOTER_LINES,
-  );
-
-  lines.push(...bodyLines.slice(0, availableBodyLines));
-  lines.push(sep());
-  lines.push(
-    line(
-      isSending
-        ? "Please wait"
-        : sendFailed
-          ? "Click to retry"
-          : isVoiceReady
-            ? "Click to send"
-        : isSpeechUnavailable
-          ? status === VOICE_NOT_CONFIGURED_STATUS
-            ? "Configure Speech in Settings"
-            : "Click to retry"
-          : isTranscribing
-            ? "Please wait"
-            : isRecording
-              ? "Click when done"
-              : "Speak now",
-      "meta",
-    ),
-  );
-
-  return lines;
-}
-
-function buildStartupDisplay(): DisplayLine[] {
-  const lines: DisplayLine[] = [];
-  const time = new Date().toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  lines.push(line(buildHeaderLine("Message Lens", time), "inverted"));
-  lines.push(sep());
-  lines.push(line("  Loading...", "normal"));
-  lines.push(line("", "normal"));
-  lines.push(line("", "normal"));
-  lines.push(sep());
-  lines.push(line("", "meta"));
-  return lines;
-}
 
 function getSelectedSender(state: AppState): string {
   const msg = state.messages[state.selectedMessageIndex];
@@ -1335,17 +910,20 @@ export function GlassesUI({
   });
   const previousScreenRef = useRef<Screen>(state.currentScreen);
   const glassesBridgeRef = useRef<EvenAppBridge | null>(null);
-  const glassesInitializedRef = useRef<boolean>(false);
-  const glassesLayoutRef = useRef<"text" | "chats" | null>(null);
-  const glassesTextRef = useRef<string>("");
-  const glassesChatIconSignatureRef = useRef<string>("");
-  const glassesChatIconsEnabledRef = useRef<boolean>(false);
+  const pageSenderRef = useRef<PageSender | null>(null);
+  const flushGlassesDisplayRef = useRef<() => Promise<void>>(async () => {});
+  const nativeMenuUnsubscribeRef = useRef<(() => void) | null>(null);
+  const loadChatsRef = useRef<(accountId: string | null) => Promise<void>>(
+    async () => {},
+  );
   const isRenderingGlassesRef = useRef<boolean>(false);
   const pendingGlassesRenderRef = useRef<boolean>(false);
-  const startupRenderCompleteRef = useRef<boolean>(false);
-  const startupDelayTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
-  );
+  const inboxWindowRef = useRef<{
+    start: number;
+    count: number;
+    menuAccountIds: (string | null)[];
+  }>({ start: 0, count: 0, menuAccountIds: [null] });
+  const renderFailureCountRef = useRef<number>(0);
   const [navVersion, setNavVersion] = useState(0);
 
   // Ref to prevent duplicate message refreshes right after sending
@@ -1413,6 +991,9 @@ export function GlassesUI({
     } catch (e) {
       console.warn("[GlassesUI] Failed to clear native overlay:", e);
     }
+    // The page is now empty: forget cached structure so the next render
+    // rebuilds instead of only upgrading (invisible) text containers.
+    pageSenderRef.current?.reset();
   }, [stopNativeOverlayEvents]);
 
   const dismissVoiceReply = useCallback(async () => {
@@ -2086,9 +1667,10 @@ export function GlassesUI({
 
       try {
         // Load chats for the saved account (or all chats if no specific account)
-        const result = await beeper.listChats(
-          savedAccountId ? { accountIDs: [savedAccountId] } : undefined,
-        );
+        const result = await beeper.listChats({
+          limit: CHAT_LIST_LIMIT,
+          ...(savedAccountId ? { accountIDs: [savedAccountId] } : {}),
+        });
         const loadedChats = result.chats;
 
         // Check if the saved chat exists in loaded chats
@@ -2326,13 +1908,6 @@ export function GlassesUI({
   ]);
 
   useEffect(() => {
-    if (!ENABLE_CUSTOM_GLASSES_RENDERER) {
-      if (nativeOverlayScreenRef.current) {
-        void hideNativeOverlay();
-      }
-      return;
-    }
-
     if (state.currentScreen === "quickReply") {
       void showQuickReplyOverlay();
       return;
@@ -2395,34 +1970,6 @@ export function GlassesUI({
         case "startup":
           // Ignore input while loading
           break;
-        case "accounts": {
-          // "All Chats" is index 0
-          if (highlightedIndex === 0) {
-            updates.selectedAccount = null;
-          } else {
-            // Find the account at this index
-            const seen = new Set<string>();
-            let itemIdx = 1;
-            for (const account of s.accounts) {
-              if (!seen.has(account.accountID)) {
-                seen.add(account.accountID);
-                if (itemIdx === highlightedIndex) {
-                  updates.selectedAccount = account.accountID;
-                  break;
-                }
-                itemIdx++;
-              }
-            }
-          }
-          updates.currentScreen = "chats";
-          updates.highlightedIndex = 0;
-          updates.isLoading = true;
-
-          // Load chats
-          void loadChats(updates.selectedAccount ?? null);
-          break;
-        }
-
         case "chats": {
           if (highlightedIndex < s.chats.length) {
             const chat = s.chats[highlightedIndex];
@@ -2439,15 +1986,23 @@ export function GlassesUI({
 
         case "messages": {
           const selectedMsg = s.messages[s.messageScrollOffset];
-          if (selectedMsg) {
+          if (!selectedMsg) {
+            break;
+          }
+          updates.selectedMessageIndex = s.messageScrollOffset;
+          // Images keep the dedicated full-screen card; text messages go
+          // straight to the reply picker (tap a bubble = reply to it).
+          const hasImage = Boolean(
+            getMessageImageUrl(selectedMsg, beeperConfig?.baseUrl),
+          );
+          if (hasImage) {
             updates.currentScreen = "messageDetail";
-            updates.selectedMessageIndex = s.messageScrollOffset;
             updates.messageDetailScrollOffset = 0;
             updates.messageDetailImageTile = null;
             updates.messageDetailImageStatus = "none";
-            if (ENABLE_CUSTOM_GLASSES_RENDERER) {
-              void showMessageDetailOverlay(selectedMsg);
-            }
+          } else {
+            updates.currentScreen = "quickReply";
+            updates.highlightedIndex = 0;
           }
           break;
         }
@@ -2494,10 +2049,10 @@ export function GlassesUI({
     },
     [
       beeper,
+      beeperConfig?.baseUrl,
       handleVoiceReplySelect,
       startVoiceReply,
       submitVoiceReply,
-      showMessageDetailOverlay,
     ],
   );
 
@@ -2510,12 +2065,8 @@ export function GlassesUI({
         case "startup":
           // Can't go back while loading
           break;
-        case "accounts":
-          // Can't go back
-          break;
         case "chats":
-          updates.currentScreen = "accounts";
-          updates.selectedAccount = null;
+          // Root screen: handled by the native exit dialogue in onGlassAction.
           break;
         case "messages":
           updates.currentScreen = "chats";
@@ -2584,9 +2135,10 @@ export function GlassesUI({
         throw new Error("Beeper is not configured");
       }
 
-      const result = await beeper.listChats(
-        accountId ? { accountIDs: [accountId] } : undefined,
-      );
+      const result = await beeper.listChats({
+        limit: CHAT_LIST_LIMIT,
+        ...(accountId ? { accountIDs: [accountId] } : {}),
+      });
       const finalChats = result.chats;
       setState((s) => {
         const sameChats = areChatsEqual(s.chats, finalChats);
@@ -2623,6 +2175,9 @@ export function GlassesUI({
       });
     }
   }
+
+  loadChatsRef.current = (accountId: string | null) =>
+    loadChats(accountId);
 
   // Load messages
   async function loadMessages(
@@ -2766,37 +2321,6 @@ export function GlassesUI({
     }
   }
 
-  const getDisplayLines = useCallback(
-    (snapshot: AppState, nav: GlassNavState): DisplayLine[] => {
-      switch (snapshot.currentScreen) {
-        case "accounts":
-          return buildAccountsDisplay(snapshot, nav.highlightedIndex);
-        case "startup":
-          return buildStartupDisplay();
-        case "chats":
-          return buildChatsDisplay(snapshot, nav.highlightedIndex);
-        case "messages":
-          return buildMessagesDisplay(snapshot, nav.highlightedIndex);
-        case "messageDetail":
-          return buildMessageDetailDisplay(
-            snapshot,
-            snapshot.messageDetailImageTile &&
-              snapshot.messageDetailImageTile.messageId ===
-                snapshot.messages[snapshot.selectedMessageIndex]?.id
-              ? "loaded"
-              : snapshot.messageDetailImageStatus,
-          );
-        case "quickReply":
-          return buildQuickReplyDisplay(snapshot, nav.highlightedIndex);
-        case "voiceReply":
-          return buildVoiceReplyDisplay(snapshot);
-        default:
-          return [line("Message Lens", "inverted")];
-      }
-    },
-    [],
-  );
-
   // Handle glass actions
   // Note: We use a ref to access latest handlers to avoid stale closure issues
   const handleSelectRef = useRef(handleSelect);
@@ -2928,7 +2452,7 @@ export function GlassesUI({
         case "GO_BACK": {
           // Even Hub submission requirement: root-page double-tap must show
           // the native exit dialogue. See page-lifecycle.md.
-          if (snapshot.currentScreen === "accounts") {
+          if (snapshot.currentScreen === "chats") {
             void getBridge().then((b) => b?.shutDownPageContainer(1));
             return nav;
           }
@@ -2943,268 +2467,168 @@ export function GlassesUI({
     [], // Empty deps - we use refs to access latest handlers
   );
 
-  const toDisplayData = useCallback(
-    (snapshot: AppState, nav: GlassNavState) => ({
-      lines: getDisplayLines(snapshot, nav),
-    }),
-    [getDisplayLines],
-  );
-
-  const getPageMode = useCallback(
-    (_screen: string): "text" | "home" =>
-      stateRef.current.currentScreen === "messageDetail" &&
-      stateRef.current.messageDetailImageTile
-        ? "home"
-        : "text",
+  const toInboxModels = useCallback(
+    (chats: BeeperChat[]): InboxModel[] =>
+      chats.map((chat) => ({
+        id: chat.id,
+        title: chat.title,
+        accountId: chat.accountID,
+        unreadCount: chat.unreadCount,
+        lastActivity: chat.lastActivity,
+        previewText: getChatPreviewText(chat),
+      })),
     [],
   );
 
-  const homeImageTiles = state.messageDetailImageTile
-    && state.messageDetailImageTile.bytes.length > 0
-    ? [
-        {
-          id: MESSAGE_DETAIL_CONTAINER.IMAGE_ID,
-          name: MESSAGE_DETAIL_CONTAINER.IMAGE_NAME,
-          bytes: state.messageDetailImageTile.bytes,
-          x: MESSAGE_MEDIA_IMAGE_X,
-          y: MESSAGE_MEDIA_IMAGE_Y,
-          w: MESSAGE_MEDIA_IMAGE_WIDTH,
-          h: MESSAGE_MEDIA_IMAGE_HEIGHT,
-        },
-      ]
-    : undefined;
+  const toThreadModels = useCallback(
+    (messages: BeeperMessage[], baseUrl?: string): ThreadModel[] =>
+      messages.map((message) => ({
+        id: message.id,
+        senderName: message.senderName,
+        senderID: message.senderID,
+        timestamp: message.timestamp,
+        text: buildThreadBody(message),
+        isSender: message.isSender,
+        hasImage: Boolean(getMessageImageUrl(message, baseUrl)),
+      })),
+    [],
+  );
 
-  const ensureGlassesStartup = useCallback(async (bridge: EvenAppBridge) => {
-    if (glassesInitializedRef.current) {
-      return;
+  const loadAvatarBytes = useCallback(async (key: string) => {
+    try {
+      const bytes = await getPlatformAvatarPng(key);
+      return new Uint8Array(bytes);
+    } catch (e) {
+      console.warn("[GlassesUI] Avatar generation failed:", e);
+      return null;
     }
-
-    const startupContainer = new CreateStartUpPageContainer({
-      containerTotalNum: 2,
-      textObject: [
-        new TextContainerProperty({
-          containerID: BASE_PAGE_CONTAINER.OVERLAY_ID,
-          containerName: BASE_PAGE_CONTAINER.OVERLAY_NAME,
-          xPosition: 0,
-          yPosition: 0,
-          width: GLASSES_DISPLAY_WIDTH,
-          height: GLASSES_DISPLAY_HEIGHT,
-          borderWidth: 0,
-          borderColor: 0,
-          borderRadius: 0,
-          paddingLength: 0,
-          content: "",
-          isEventCapture: 1,
-        }),
-        new TextContainerProperty({
-          containerID: BASE_PAGE_CONTAINER.TEXT_ID,
-          containerName: BASE_PAGE_CONTAINER.TEXT_NAME,
-          xPosition: 0,
-          yPosition: 0,
-          width: GLASSES_DISPLAY_WIDTH,
-          height: GLASSES_DISPLAY_HEIGHT,
-          borderWidth: 0,
-          borderColor: 0,
-          borderRadius: 0,
-          paddingLength: 6,
-          content: "Message Lens started\nPlease continue on phone",
-          isEventCapture: 0,
-        }),
-      ],
-      imageObject: [],
-      listObject: [],
-    });
-
-    await bridge.createStartUpPageContainer(startupContainer);
-    glassesInitializedRef.current = true;
-    glassesLayoutRef.current = "text";
   }, []);
 
-  const renderTextPage = useCallback(
-    async (bridge: EvenAppBridge, text: string) => {
-      if (glassesLayoutRef.current !== "text") {
-        await bridge.rebuildPageContainer(
-          new RebuildPageContainer({
-            containerTotalNum: 2,
-            textObject: [
-              new TextContainerProperty({
-                containerID: BASE_PAGE_CONTAINER.OVERLAY_ID,
-                containerName: BASE_PAGE_CONTAINER.OVERLAY_NAME,
-                xPosition: 0,
-                yPosition: 0,
-                width: GLASSES_DISPLAY_WIDTH,
-                height: GLASSES_DISPLAY_HEIGHT,
-                borderWidth: 0,
-                borderColor: 0,
-                borderRadius: 0,
-                paddingLength: 0,
-                content: "",
-                isEventCapture: 1,
-              }),
-              new TextContainerProperty({
-                containerID: BASE_PAGE_CONTAINER.TEXT_ID,
-                containerName: BASE_PAGE_CONTAINER.TEXT_NAME,
-                xPosition: 0,
-                yPosition: 0,
-                width: GLASSES_DISPLAY_WIDTH,
-                height: GLASSES_DISPLAY_HEIGHT,
-                borderWidth: 0,
-                borderColor: 0,
-                borderRadius: 0,
-                paddingLength: 6,
-                content: text,
-                isEventCapture: 0,
-              }),
-            ],
-            imageObject: [],
-            listObject: [],
-          }),
-        );
-        glassesLayoutRef.current = "text";
-        glassesTextRef.current = text;
-        glassesChatIconSignatureRef.current = "";
-        return;
-      }
+  /**
+   * Contextual menu on the Inbox is the account filter (it replaces the old
+   * Accounts screen). menuItemClickEvent is not part of mapGlassEvent.
+   */
+  const subscribeNativeMenu = useCallback((bridge: EvenAppBridge) => {
+    if (nativeMenuUnsubscribeRef.current) {
+      nativeMenuUnsubscribeRef.current();
+    }
+    nativeMenuUnsubscribeRef.current = bridge.onEvenHubEvent((event) => {
+      const itemID = event.menuItemClickEvent?.itemID;
+      if (!itemID) return;
 
-      if (glassesTextRef.current === text) {
-        return;
-      }
+      const accountIds = inboxWindowRef.current.menuAccountIds;
+      if (itemID < 1 || itemID > accountIds.length) return;
+      const accountId = accountIds[itemID - 1] ?? null;
+      if (accountId === stateRef.current.selectedAccount) return;
 
-      await bridge.textContainerUpgrade(
-        new TextContainerUpgrade({
-          containerID: BASE_PAGE_CONTAINER.TEXT_ID,
-          containerName: BASE_PAGE_CONTAINER.TEXT_NAME,
-          contentOffset: 0,
-          contentLength: text.length,
-          content: text,
-        }),
-      );
-      glassesTextRef.current = text;
+      setState((s) => ({
+        ...s,
+        selectedAccount: accountId,
+        highlightedIndex: 0,
+        isLoading: true,
+      }));
+      void loadChatsRef.current(accountId);
+    });
+  }, []);
+
+  const ensurePageSender = useCallback(
+    (bridge: EvenAppBridge) => {
+      if (!pageSenderRef.current) {
+        pageSenderRef.current = new PageSender({
+          bridge,
+          loadImage: loadAvatarBytes,
+          log: (message, detail) => {
+            if (detail === undefined) {
+              console.warn(`[GlassesUI] ${message}`);
+            } else {
+              console.warn(`[GlassesUI] ${message}`, detail);
+            }
+          },
+        });
+      }
+      return pageSenderRef.current;
     },
-    [],
+    [loadAvatarBytes],
   );
 
-  const renderChatsPage = useCallback(
-    async (bridge: EvenAppBridge, snapshot: AppState, nav: GlassNavState) => {
-      const lines = buildChatsDisplay(snapshot, nav.highlightedIndex);
-      const text = buildGlassesText(lines);
-      const { visible } = getVisibleChatWindow(
-        snapshot.chats,
-        nav.highlightedIndex,
-      );
-      const platformIds = visible.map((chat) => chat.accountID);
-      const iconSignature = platformIds.join("|");
-      // Image containers are limited to 144px height on G2 hardware.
-      const maxIconRows = Math.floor(144 / CHAT_ROW_HEIGHT);
-      const iconRows = Math.min(MAX_VISIBLE_ITEMS - 2, maxIconRows);
-      const iconHeight = iconRows * CHAT_ROW_HEIGHT;
-      const shouldRenderIcons =
-        glassesChatIconsEnabledRef.current && visible.length > 0;
-      const targetLayout: "text" | "chats" = shouldRenderIcons
-        ? "chats"
-        : "text";
+  const buildCurrentPage = useCallback(
+    (snapshot: AppState, nav: GlassNavState): PageSpec | null => {
+      const inboxChats = toInboxModels(snapshot.chats);
 
-      if (targetLayout === "text") {
-        await renderTextPage(bridge, text);
-        return;
+      switch (snapshot.currentScreen) {
+        case "startup":
+          return buildInboxPage({
+            chats: [],
+            highlightedIndex: 0,
+            filterLabel: "Message Lens",
+            loading: true,
+          }).page;
+
+        case "chats": {
+          const result = buildInboxPage({
+            chats: inboxChats,
+            highlightedIndex: nav.highlightedIndex,
+            filterLabel: snapshot.demoMode
+              ? "Inbox DEMO"
+              : snapshot.selectedAccount
+                ? `${getPlatformTag(snapshot.selectedAccount)} chats`
+                : "Inbox",
+            loading: snapshot.isLoading,
+            setupRequired: snapshot.setupRequired,
+            loadFailed: snapshot.messageLoadFailed && snapshot.chats.length === 0,
+            demoMode: snapshot.demoMode,
+            menuAccounts: snapshot.accounts.map((account) => account.accountID),
+            withAvatars: pageSenderRef.current
+              ? pageSenderRef.current.imagesEnabled
+              : true,
+          });
+          inboxWindowRef.current = {
+            start: result.windowStart,
+            count: result.visibleCount,
+            menuAccountIds: result.menuAccountIds,
+          };
+          return result.page;
+        }
+
+        case "messages": {
+          const chat = snapshot.chats.find((c) => c.id === snapshot.selectedChat);
+          const threadMessages = toThreadModels(
+            snapshot.messages,
+            beeperConfig?.baseUrl,
+          );
+          return buildThreadPage({
+            chatTitle: chat?.title || "Thread",
+            platformTag: chat ? getPlatformTag(chat.accountID) : "",
+            messages: threadMessages,
+            selectedIndex: snapshot.messageScrollOffset,
+            loading: snapshot.isLoading,
+            setupRequired: snapshot.setupRequired || snapshot.messageLoadFailed,
+            pendingText: snapshot.voiceStatus,
+          });
+        }
+
+        case "messageDetail":
+        case "quickReply":
+        case "voiceReply": {
+          const chat = snapshot.chats.find((c) => c.id === snapshot.selectedChat);
+          const threadMessages = toThreadModels(
+            snapshot.messages,
+            beeperConfig?.baseUrl,
+          );
+          return buildThreadPage({
+            chatTitle: chat?.title || "Thread",
+            platformTag: chat ? getPlatformTag(chat.accountID) : "",
+            messages: threadMessages,
+            selectedIndex: snapshot.selectedMessageIndex,
+            loading: snapshot.isLoading,
+          });
+        }
+
+        default:
+          return null;
       }
-
-      if (glassesLayoutRef.current !== "chats") {
-        await bridge.rebuildPageContainer(
-          new RebuildPageContainer({
-            containerTotalNum: 3,
-            textObject: [
-              new TextContainerProperty({
-                containerID: BASE_PAGE_CONTAINER.OVERLAY_ID,
-                containerName: BASE_PAGE_CONTAINER.OVERLAY_NAME,
-                xPosition: 0,
-                yPosition: 0,
-                width: GLASSES_DISPLAY_WIDTH,
-                height: GLASSES_DISPLAY_HEIGHT,
-                borderWidth: 0,
-                borderColor: 0,
-                borderRadius: 0,
-                paddingLength: 0,
-                content: "",
-                isEventCapture: 1,
-              }),
-              new TextContainerProperty({
-                containerID: BASE_PAGE_CONTAINER.TEXT_ID,
-                containerName: BASE_PAGE_CONTAINER.TEXT_NAME,
-                xPosition: 0,
-                yPosition: 0,
-                width: GLASSES_DISPLAY_WIDTH,
-                height: GLASSES_DISPLAY_HEIGHT,
-                borderWidth: 0,
-                borderColor: 0,
-                borderRadius: 0,
-                paddingLength: 6,
-                content: text,
-                isEventCapture: 0,
-              }),
-            ],
-            imageObject: [
-              new ImageContainerProperty({
-                containerID: BASE_PAGE_CONTAINER.CHAT_IMAGE_ID,
-                containerName: BASE_PAGE_CONTAINER.CHAT_IMAGE_NAME,
-                xPosition: CHAT_ICON_X,
-                yPosition: CHAT_ICON_START_Y,
-                width: CHAT_ICON_WIDTH,
-                height: iconHeight,
-              }),
-            ],
-            listObject: [],
-          }),
-        );
-        glassesLayoutRef.current = "chats";
-        glassesTextRef.current = text;
-        glassesChatIconSignatureRef.current = "";
-      } else if (glassesTextRef.current !== text) {
-        await bridge.textContainerUpgrade(
-          new TextContainerUpgrade({
-            containerID: BASE_PAGE_CONTAINER.TEXT_ID,
-            containerName: BASE_PAGE_CONTAINER.TEXT_NAME,
-            contentOffset: 0,
-            contentLength: text.length,
-            content: text,
-          }),
-        );
-        glassesTextRef.current = text;
-      }
-
-      if (glassesChatIconSignatureRef.current === iconSignature) {
-        return;
-      }
-
-      const iconStripBytes = await getChatIconStripPng(
-        platformIds,
-        iconRows,
-        CHAT_ROW_HEIGHT,
-        CHAT_ICON_WIDTH,
-      );
-
-      try {
-        await bridge.updateImageRawData(
-          new ImageRawDataUpdate({
-            containerID: BASE_PAGE_CONTAINER.CHAT_IMAGE_ID,
-            containerName: BASE_PAGE_CONTAINER.CHAT_IMAGE_NAME,
-            imageData: iconStripBytes,
-          }),
-        );
-      } catch (e) {
-        glassesChatIconsEnabledRef.current = false;
-        glassesLayoutRef.current = null;
-        glassesChatIconSignatureRef.current = "";
-        console.warn(
-          "[GlassesUI] Disabling chat icons after image update failure:",
-          e,
-        );
-        await renderTextPage(bridge, text);
-        return;
-      }
-      glassesChatIconSignatureRef.current = iconSignature;
     },
-    [renderTextPage],
+    [beeperConfig?.baseUrl, toInboxModels, toThreadModels],
   );
 
   const flushGlassesDisplay = useCallback(async () => {
@@ -3212,11 +2636,10 @@ export function GlassesUI({
     if (!bridge) {
       return;
     }
-
+    // Native reply/voice overlays own the page while they are open.
     if (nativeOverlayScreenRef.current) {
       return;
     }
-
     if (isRenderingGlassesRef.current) {
       pendingGlassesRenderRef.current = true;
       return;
@@ -3226,30 +2649,27 @@ export function GlassesUI({
     pendingGlassesRenderRef.current = false;
 
     try {
-      await ensureGlassesStartup(bridge);
-
-      // Delay first content render so the OS startup message is visible briefly
-      if (!startupRenderCompleteRef.current) {
-        if (!startupDelayTimeoutRef.current) {
-          startupDelayTimeoutRef.current = setTimeout(() => {
-            startupRenderCompleteRef.current = true;
-            startupDelayTimeoutRef.current = null;
-            void flushGlassesDisplay();
-          }, STARTUP_DELAY_MS);
-        }
-        isRenderingGlassesRef.current = false;
+      const sender = ensurePageSender(bridge);
+      const page = buildCurrentPage(stateRef.current, navRef.current);
+      if (!page) {
         return;
       }
+      const audit = auditPage(page);
+      if (!audit.ok) {
+        console.warn("[GlassesUI] Page layout rejected:", audit.issues);
+      }
 
-      const snapshot = stateRef.current;
-      const nav = navRef.current;
-
-      if (snapshot.currentScreen === "chats") {
-        await renderChatsPage(bridge, snapshot, nav);
+      const result = await sender.send(page);
+      if (result === "failed") {
+        renderFailureCountRef.current += 1;
+        // A repeated failure is usually a device that rejects images: drop the
+        // avatar column and render the cards full width instead.
+        if (renderFailureCountRef.current >= 2 && sender.imagesEnabled) {
+          sender.disableImages();
+          pendingGlassesRenderRef.current = true;
+        }
       } else {
-        const lines = getDisplayLines(snapshot, nav);
-        const text = buildGlassesText(lines);
-        await renderTextPage(bridge, text);
+        renderFailureCountRef.current = 0;
       }
     } catch (e) {
       console.warn("[GlassesUI] Failed to render glasses display:", e);
@@ -3257,10 +2677,12 @@ export function GlassesUI({
       isRenderingGlassesRef.current = false;
       if (pendingGlassesRenderRef.current) {
         pendingGlassesRenderRef.current = false;
-        void flushGlassesDisplay();
+        void flushGlassesDisplayRef.current();
       }
     }
-  }, [ensureGlassesStartup, getDisplayLines, renderChatsPage, renderTextPage]);
+  }, [buildCurrentPage, ensurePageSender]);
+
+  flushGlassesDisplayRef.current = flushGlassesDisplay;
 
   useEffect(() => {
     navRef.current.screen = state.currentScreen;
@@ -3285,50 +2707,23 @@ export function GlassesUI({
 
   useEffect(() => {
     void flushGlassesDisplay();
-  }, [state, navVersion, flushGlassesDisplay]);
+  }, [state, navVersion]);
 
+  // Bridge + gestures lifecycle: the native container renderer is the only
+  // path (tap/scroll reach us through bridge events and keyboard simulation).
   useEffect(() => {
-    if (!ENABLE_CUSTOM_GLASSES_RENDERER) {
-      return;
-    }
     let disposed = false;
     let unsubscribe: (() => void) | null = null;
+    let unbindKeyboard: (() => void) | null = null;
 
-    async function initGlasses() {
-      try {
-        const bridge = await waitForEvenAppBridge();
-        if (disposed) return;
-
-        glassesBridgeRef.current = bridge;
-        unsubscribe = bridge.onEvenHubEvent((event: EvenHubEvent) => {
-          if (nativeOverlayScreenRef.current) {
-            return;
-          }
-
-          const action = mapGlassEvent(event);
-          if (!action) {
-            return;
-          }
-
-          const snapshot = stateRef.current;
-          const nextNav = onGlassAction(action, navRef.current, snapshot);
-          navRef.current = {
-            ...nextNav,
-            screen: stateRef.current.currentScreen,
-          };
-          setNavVersion((v) => v + 1);
-          void flushGlassesDisplay();
-        });
-
-        await ensureGlassesStartup(bridge);
-        void flushGlassesDisplay();
-      } catch (e) {
-        console.warn("[GlassesUI] Failed to initialize glasses bridge:", e);
+    const dispatch = (event: EvenHubEvent) => {
+      if (nativeOverlayScreenRef.current) {
+        return;
       }
-    }
-
-    initGlasses();
-    const unbindKeyboard = bindKeyboard((action) => {
+      const action = mapGlassEvent(event);
+      if (!action) {
+        return;
+      }
       const snapshot = stateRef.current;
       const nextNav = onGlassAction(action, navRef.current, snapshot);
       navRef.current = {
@@ -3336,89 +2731,48 @@ export function GlassesUI({
         screen: stateRef.current.currentScreen,
       };
       setNavVersion((v) => v + 1);
-      void flushGlassesDisplay();
+    };
+
+    async function initGlasses() {
+      try {
+        const bridge = await waitForEvenAppBridge();
+        if (disposed) return;
+
+        glassesBridgeRef.current = bridge;
+        ensurePageSender(bridge);
+        subscribeNativeMenu(bridge);
+        unsubscribe = bridge.onEvenHubEvent(dispatch);
+        setNavVersion((v) => v + 1);
+      } catch (e) {
+        console.warn("[GlassesUI] Failed to initialize glasses bridge:", e);
+      }
+    }
+
+    void initGlasses();
+
+    unbindKeyboard = bindKeyboard((action) => {
+      const snapshot = stateRef.current;
+      const nextNav = onGlassAction(action, navRef.current, snapshot);
+      navRef.current = {
+        ...nextNav,
+        screen: stateRef.current.currentScreen,
+      };
+      setNavVersion((v) => v + 1);
     });
 
     return () => {
       disposed = true;
       unsubscribe?.();
-      unbindKeyboard();
+      unbindKeyboard?.();
       glassesBridgeRef.current = null;
-      glassesInitializedRef.current = false;
-      glassesLayoutRef.current = null;
-      glassesTextRef.current = "";
-      glassesChatIconSignatureRef.current = "";
-      glassesChatIconsEnabledRef.current = false;
-      startupRenderCompleteRef.current = false;
-      if (startupDelayTimeoutRef.current) {
-        clearTimeout(startupDelayTimeoutRef.current);
-        startupDelayTimeoutRef.current = null;
-      }
+      pageSenderRef.current = null;
+      renderFailureCountRef.current = 0;
     };
-  }, [ensureGlassesStartup, flushGlassesDisplay, onGlassAction]);
-
-  if (!ENABLE_CUSTOM_GLASSES_RENDERER) {
-    return (
-      <ToolkitGlassesBridge
-        state={state}
-        currentScreen={state.currentScreen}
-        toDisplayData={toDisplayData}
-        onGlassAction={onGlassAction}
-        getPageMode={getPageMode}
-        homeImageTiles={homeImageTiles}
-      />
-    );
-  }
+    // The handlers read live state through refs; registering once is intended.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onGlassAction]);
 
   // This is a headless component - renders nothing in DOM
-  return null;
-}
-
-function ToolkitGlassesBridge({
-  state,
-  currentScreen,
-  toDisplayData,
-  onGlassAction,
-  getPageMode,
-  homeImageTiles,
-}: {
-  state: AppState;
-  currentScreen: Screen;
-  toDisplayData: (
-    snapshot: AppState,
-    nav: GlassNavState,
-  ) => { lines: DisplayLine[] };
-  onGlassAction: (
-    action: GlassAction,
-    nav: GlassNavState,
-    snapshot: AppState,
-  ) => GlassNavState;
-  getPageMode: (screen: string) => "text" | "home";
-  homeImageTiles?: {
-    id: number;
-    name: string;
-    bytes: Uint8Array;
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  }[];
-}) {
-  const deriveScreen = useCallback(
-    (_path: string) => currentScreen,
-    [currentScreen],
-  );
-
-  useGlasses({
-    getSnapshot: () => state,
-    toDisplayData,
-    onGlassAction,
-    deriveScreen,
-    appName: "even-messages",
-    getPageMode,
-    homeImageTiles,
-  });
-
   return null;
 }
 

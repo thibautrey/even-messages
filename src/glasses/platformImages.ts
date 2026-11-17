@@ -429,3 +429,92 @@ export function generateChatImageContainers(
   
   return containers;
 }
+
+// ═══════════════════════════════════════════════════════════════
+// AVATARS (bordered platform disc, mirroring the list avatars)
+// ═══════════════════════════════════════════════════════════════
+
+export const AVATAR_DEFAULT_SIZE = 44;
+
+const avatarCache: Map<string, string> = new Map();
+
+/** Two-letter tag drawn inside an avatar (WA, TG, DC...). */
+function getAvatarTag(platformId: string): string {
+  const platform = normalizePlatform(platformId);
+  const tags: Record<string, string> = {
+    whatsapp: 'WA',
+    signal: 'SI',
+    telegram: 'TG',
+    slack: 'SL',
+    discord: 'DC',
+    matrix: 'MX',
+    imessage: 'iM',
+    sms: 'SM',
+    email: '@',
+    irc: 'IR',
+    beeper: 'BP',
+    other: '--',
+  };
+  return tags[platform] || '--';
+}
+
+/**
+ * Render a single platform avatar: dark blue disc, bright ring and a
+ * two-letter tag, matching the bordered card look of the Inbox.
+ */
+export async function getPlatformAvatarPng(
+  platformId: string,
+  size: number = AVATAR_DEFAULT_SIZE,
+): Promise<number[]> {
+  const platform = normalizePlatform(platformId);
+  const cacheKey = `avatar-${platform}-${size}`;
+  const cached = avatarCache.get(cacheKey);
+  if (cached) {
+    return pngDataUrlToBytes(cached);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not get canvas context');
+  }
+
+  const center = size / 2;
+  const ringWidth = Math.max(2, Math.round(size / 14));
+
+  ctx.clearRect(0, 0, size, size);
+  // Disc background (dark) so bright text stays readable.
+  ctx.beginPath();
+  ctx.arc(center, center, center - ringWidth, 0, Math.PI * 2);
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fill();
+
+  // Ring.
+  ctx.beginPath();
+  ctx.arc(center, center, center - ringWidth / 2 - 0.5, 0, Math.PI * 2);
+  ctx.strokeStyle = '#e8e8e8';
+  ctx.lineWidth = ringWidth;
+  ctx.stroke();
+
+  // Interior cross line (subtle texture, keeps the disc from reading as a blob).
+  ctx.beginPath();
+  ctx.moveTo(ringWidth + 2, center);
+  ctx.lineTo(size - ringWidth - 2, center);
+  ctx.strokeStyle = '#4a4a4a';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Tag.
+  const tag = getAvatarTag(platform);
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold ${Math.round(size * 0.34)}px "Courier New", monospace`;
+  ctx.fillText(tag, center, center + Math.round(size * 0.02));
+
+  const dataUrl = canvas.toDataURL('image/png');
+  avatarCache.set(cacheKey, dataUrl);
+  return pngDataUrlToBytes(dataUrl);
+}

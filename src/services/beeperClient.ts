@@ -25,6 +25,14 @@ export interface BeeperAccount {
   }
 }
 
+export interface BeeperChatPreview {
+  text?: string
+  senderName?: string
+  isSender?: boolean
+  type?: string
+  hasAttachment?: boolean
+}
+
 export interface BeeperChat {
   id: string
   localChatID?: string
@@ -42,6 +50,8 @@ export interface BeeperChat {
   isArchived: boolean
   isMuted: boolean
   isPinned: boolean
+  /** Last message preview, used by the inbox list on glasses and web. */
+  preview?: BeeperChatPreview
 }
 
 export interface BeeperUser {
@@ -302,6 +312,38 @@ export function formatMessageText(msg: BeeperMessage): string {
   return result
 }
 
+function normalizeChatPreview(raw: unknown): BeeperChatPreview | undefined {
+  if (!isRecord(raw)) return undefined
+
+  const preview: BeeperChatPreview = {}
+  const text = raw.text
+  if (typeof text === 'string' && text.trim()) {
+    preview.text = text
+  }
+  const senderName = raw.senderName
+  if (typeof senderName === 'string' && senderName.trim()) {
+    preview.senderName = senderName
+  }
+  if (typeof raw.isSender === 'boolean') {
+    preview.isSender = raw.isSender
+  }
+  if (typeof raw.type === 'string') {
+    preview.type = raw.type
+  }
+  if (Array.isArray(raw.attachments) && raw.attachments.length > 0) {
+    preview.hasAttachment = true
+  }
+
+  return Object.keys(preview).length > 0 ? preview : undefined
+}
+
+function normalizeChat(raw: unknown): BeeperChat | null {
+  if (!isRecord(raw)) return null
+  const preview = normalizeChatPreview(raw.preview)
+  const chat = raw as unknown as BeeperChat
+  return preview ? { ...chat, preview } : chat
+}
+
 /**
  * Beeper Desktop API Client
  */
@@ -362,8 +404,10 @@ export class BeeperClient {
     cursor?: string
     direction?: 'after' | 'before'
     accountIDs?: string[]
+    limit?: number
   }): Promise<{ chats: BeeperChat[]; cursor?: string }> {
     const params = new URLSearchParams()
+    if (options?.limit) params.set('limit', String(options.limit))
     if (options?.cursor) params.set('cursor', options.cursor)
     if (options?.direction) params.set('direction', options.direction)
     if (options?.accountIDs?.length) {
@@ -382,8 +426,11 @@ export class BeeperClient {
     
     const data = await response.json()
     // API returns 'items' not 'chats'
+    const items: unknown[] = data.items || data.chats || []
     return {
-      chats: data.items || data.chats || [],
+      chats: items
+        .map((chat: unknown) => normalizeChat(chat))
+        .filter((chat: BeeperChat | null): chat is BeeperChat => chat !== null),
       cursor: data.oldestCursor || data.cursor,
     }
   }
