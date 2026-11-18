@@ -273,30 +273,11 @@ const STARTUP_CANDIDATES: StartupCandidate[] = [
   },
 ]
 
-let acceptedStartupLabel: string | null = null;
-let startupCandidateIndex = 0;
-let shutdownAttempted = false;
-
-/**
- * A previous run (or a crashed session) can keep the page container alive on
- * the device, in which case every create is refused. Closing it once per
- * session before the first create clears that state.
- */
-async function resetGlassesPage(bridge: EvenAppBridge): Promise<void> {
-  if (shutdownAttempted) return;
-  shutdownAttempted = true;
-  try {
-    const result = await bridge.shutDownPageContainer(0);
-    glassesLog(
-      "info",
-      `Pre-create page reset: ${result === false ? "refused" : "ok"}`,
-    );
-  } catch (e) {
-    glassesLog("warn", "Pre-create page reset failed", e);
-  }
-}
-
 type StartupAttempt = StartUpPageCreateResult | "invalid-input" | "threw";
+
+function attemptName(attempt: StartupAttempt): string {
+  return typeof attempt === "number" ? describeStartupResult(attempt) : attempt;
+}
 
 async function submitStartupCandidate(
   bridge: EvenAppBridge,
@@ -317,29 +298,34 @@ async function submitStartupCandidate(
     if (!result) {
       return "threw";
     }
-    return StartUpPageCreateResult.normalize(result);
+    const normalized = StartUpPageCreateResult.normalize(result);
+    if (normalized !== StartUpPageCreateResult.success) {
+      // widgetId and container ids are the only parts the SDK injects or
+      // forwards verbatim; showing them makes host rejections comparable.
+      glassesLog(
+        "debug",
+        `Rejected payload ${candidate.label}`,
+        JSON.stringify(CreateStartUpPageContainer.toJson(container)),
+      );
+    }
+    return normalized;
   } catch (e) {
     glassesLog("error", `Start-up page ${candidate.label} threw`, e);
     return "threw";
   }
 }
 
-function attemptName(attempt: StartupAttempt): string {
-  return typeof attempt === "number" ? describeStartupResult(attempt) : attempt;
-}
+let acceptedStartupLabel: string | null = null;
+let startupCandidateIndex = 0;
+/** Set after a full rotation fails: stop retrying until asked to relaunch. */
+let startupGaveUp = false;
 
-/**
- * The host requires createStartUpPageContainer before any rebuild; without it
- * the app stays on the Even launcher and nothing reaches the glasses.
- */
 async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
   const startedAt = performance.now();
-  await resetGlassesPage(bridge);
   const candidate =
     STARTUP_CANDIDATES[startupCandidateIndex] ?? STARTUP_CANDIDATES[0];
   const attempt = await submitStartupCandidate(bridge, candidate);
   const name = attemptName(attempt);
-  const outsideEvenApp = !/Even/i.test(navigator.userAgent);
 
   if (attempt === StartUpPageCreateResult.success) {
     acceptedStartupLabel = candidate.label;
@@ -360,25 +346,22 @@ async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
     )}`,
   );
   glassesLog(
-    outsideEvenApp ? "warn" : "error",
+    "error",
     `Start-up page ${candidate.label}: ${name} (${Math.round(
       performance.now() - startedAt,
-    )}ms)` +
-      (outsideEvenApp
-        ? " - no Even host in this browser; open the app from Even"
-        : ""),
+    )}ms)`,
   );
-  if (!outsideEvenApp) {
-    startupCandidateIndex += 1;
-    if (startupCandidateIndex >= STARTUP_CANDIDATES.length) {
-      startupCandidateIndex = 0;
-      glassesLog(
-        "error",
-        `Every start-up layout was rejected; last accepted this session: ${
-          acceptedStartupLabel ?? "none"
-        }`,
-      );
-    }
+  // Every layout is tried in turn; the one this device accepts is remembered.
+  startupCandidateIndex =
+    (startupCandidateIndex + 1) % STARTUP_CANDIDATES.length;
+  if (startupCandidateIndex === 0) {
+    glassesLog(
+      "error",
+      `Every start-up layout was rejected; last accepted this session: ${
+        acceptedStartupLabel ?? "none"
+      }. Use Relaunch glasses in the debug console to try again.`,
+    );
+    startupGaveUp = true;
   }
   return false;
 }
@@ -3167,6 +3150,9 @@ export function GlassesUI({
     pendingGlassesRenderRef.current = false;
 
     try {
+      if (!startupPageReadyRef.current && startupGaveUp) {
+        return;
+      }
       if (!startupPageReadyRef.current && !startupInFlightRef.current) {
         startupInFlightRef.current = true;
         startupPageReadyRef.current = await createStartupPage(bridge).finally(
@@ -3174,7 +3160,7 @@ export function GlassesUI({
             startupInFlightRef.current = false;
           },
         );
-        if (!startupPageReadyRef.current) {
+        if (!startupPageReadyRef.current && !startupGaveUp) {
           // Retry with backoff: the host rejects the page while the glasses
           // are still connecting, and recovers once they report connected.
           if (!startupRetryTimeoutRef.current) {
@@ -3246,11 +3232,31 @@ export function GlassesUI({
   // The debug console can force a fresh startup attempt when the glasses
   // stayed on the launcher after a failed handshake.
   useEffect(() => {
-    const retry = () => {
+    const retry = async () => {
+      const bridge = glassesBridgeRef.current;
       startupPageReadyRef.current = false;
+      startupCandidateIndex = 0;
+      startupGaveUp = false;
       pageSenderRef.current?.reset();
       renderFailureCountRef.current = 0;
-      glassesLog("info", "Retrying glasses launch");
+      if (startupRetryTimeoutRef.current) {
+        clearTimeout(startupRetryTimeoutRef.current);
+        startupRetryTimeoutRef.current = null;
+      }
+      glassesLog("info", "Relaunching glasses: closing then recreating");
+      if (bridge) {
+        // A stale container from the previous run blocks every create; close
+        // it once here, explicitly, instead of before each attempt.
+        try {
+          const closed = await bridge.shutDownPageContainer(0);
+          glassesLog(
+            "info",
+            `Page closed before relaunch: ${closed === false ? "refused" : "ok"}`,
+          );
+        } catch (e) {
+          glassesLog("warn", "Page close failed before relaunch", e);
+        }
+      }
       void flushGlassesDisplayRef.current();
     };
     const probeLayouts = async () => {
@@ -3351,6 +3357,8 @@ export function GlassesUI({
               if (startupPageReadyRef.current) {
                 return;
               }
+              // Initial connection is not a reason to bypass a give-up: the
+              // device reports connected on every retry, which would loop.
               glassesLog("info", "Glasses connected; creating start-up page");
               startupAttemptRef.current = 0;
               if (startupRetryTimeoutRef.current) {
@@ -3390,7 +3398,6 @@ export function GlassesUI({
       pageSenderRef.current = null;
       renderFailureCountRef.current = 0;
       startupPageReadyRef.current = false;
-      shutdownAttempted = false;
       deviceStatusUnsubscribeRef.current?.();
       deviceStatusUnsubscribeRef.current = null;
       if (startupRetryTimeoutRef.current) {

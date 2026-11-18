@@ -811,4 +811,24 @@ test("Glasses start-up page retries with backoff and reacts to device status", (
     "the host rejection must be worked around by trying known layouts",
   );
   assert.match(glasses, /message-lens:probe-startup/);
+  assert.match(
+    glasses,
+    /startupCandidateIndex =\s*\(startupCandidateIndex \+ 1\) % STARTUP_CANDIDATES\.length/,
+    "a rejected layout must advance to the next one",
+  );
+  assert.doesNotMatch(
+    glasses,
+    /resetGlassesPage/,
+    "the app must not close the page before each create attempt",
+  );
+  assert.match(
+    glasses,
+    /startupGaveUp = true/,
+    "a full rotation of rejected layouts must stop the retry loop",
+  );
+  assert.doesNotMatch(
+    glasses,
+    /navigator\.userAgent/,
+    "layout rotation must not depend on a User-Agent guess",
+  );
 });

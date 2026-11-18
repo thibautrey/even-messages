@@ -124,9 +124,9 @@ export function DebugConsole({ onClose }: { onClose: () => void }) {
                       new Event("message-lens:retry-glasses"),
                     );
                   }}
-                  title="Recreate the start-up page and redraw the glasses"
+                  title="Close the page, then recreate it and redraw the glasses"
                 >
-                  Retry glasses
+                  Relaunch glasses
                 </button>
                 <button
                   type="button"
