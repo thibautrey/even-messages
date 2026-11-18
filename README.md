@@ -354,6 +354,21 @@ bundled 5-second French sample twice and export the report as JSON.
 These figures come from desktop Chromium; treat them as a smoke benchmark only. The numbers
 that matter are those exported from the iPhone WebView.
 
+### In-app debug console
+
+Tap the footer of the web UI **five times quickly** (anywhere on
+"Message Lens" or the status badges; the Settings button is excluded) to open an
+in-app console with two tabs:
+
+- **Glasses app** — every `[GlassesUI]`, `[PageSender]` and bridge line,
+  including the `createStartUpPageContainer` result.
+- **Web UI** — app startup, config storage and network failures.
+
+`Retry glasses` recreates the start-up page and redraws, `Problems` filters to
+warnings/errors, and `Copy` puts the visible tab on the clipboard. Nothing is
+tracked beyond the last 400 lines per tab, and no audio or message text is
+logged.
+
 ### G2 validation protocol
 
 1. Install the `.ehpk` on the Even App (iPhone, iOS 18.7) with Beeper configured.

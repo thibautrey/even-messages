@@ -1,4 +1,4 @@
-import { useCallback, useState, useRef, useEffect } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BeeperAccount,
@@ -29,6 +29,8 @@ import { PlatformIcon, normalizePlatform, PLATFORM_COLORS } from "./PlatformIcon
 import { describeChatPreview } from "../utils/chatPreview";
 import { buildBeeperAssetUrl, loadBeeperImageObjectUrl } from "../utils/beeperAssets";
 import { formatRelativeTime, getPlatformTag } from "../glasses/inboxLayout";
+import { createRapidTapDetector, pushDebugLog } from "../utils/debugLog";
+import { DebugConsole } from "./DebugConsole";
 import styles from "./DevModeUI.module.css";
 
 /**
@@ -185,88 +187,7 @@ function getDiscoveryStatusMessage(
   return error;
 }
 
-// Debug logging system
-interface LogEntry {
-  id: number;
-  timestamp: Date;
-  type:
-    | "api-request"
-    | "api-response"
-    | "api-error"
-    | "console"
-    | "info"
-    | "cors";
-  message: string;
-  details?: string;
-  status?: number;
-  duration?: number;
-}
-
-let logIdCounter = 0;
-const MAX_LOGS = 500;
-
-// Global log storage
-const globalLogs: LogEntry[] = [];
-
-// Capture console.log, console.error, console.warn
-const originalLog = console.log;
-const originalError = console.error;
-const originalWarn = console.warn;
-
-console.log = (...args: any[]) => {
-  originalLog.apply(console, args);
-  addLog("console", args.map((a) => formatValue(a)).join(" "));
-};
-
-console.error = (...args: any[]) => {
-  originalError.apply(console, args);
-  addLog("console", args.map((a) => formatValue(a)).join(" "), "error");
-};
-
-console.warn = (...args: any[]) => {
-  originalWarn.apply(console, args);
-  addLog("console", args.map((a) => formatValue(a)).join(" "), "warn");
-};
-
-function formatValue(val: any): string {
-  if (val === null) return "null";
-  if (val === undefined) return "undefined";
-  if (typeof val === "object") {
-    try {
-      return JSON.stringify(val);
-    } catch {
-      return String(val);
-    }
-  }
-  return String(val);
-}
-
-function addLog(
-  type: LogEntry["type"],
-  message: string,
-  _subtype: "error" | "warn" | "info" = "info",
-  details?: string,
-  status?: number,
-  duration?: number,
-) {
-  const entry: LogEntry = {
-    id: ++logIdCounter,
-    timestamp: new Date(),
-    type,
-    message,
-    details,
-    status,
-    duration,
-  };
-  globalLogs.unshift(entry);
-  if (globalLogs.length > MAX_LOGS) {
-    globalLogs.pop();
-  }
-  // Trigger re-render if listener is set
-  if (onNewLog) onNewLog(entry);
-}
-
-let onNewLog: ((entry: LogEntry) => void) | null = null;
+// Requests are recorded in the shared debug bus under the "web" tab.
 
 function getRequestUrl(input: string | URL | Request): string {
   if (typeof input === "string") return input;
@@ -332,20 +253,20 @@ if (!patchedWindow.__evenMessagesFetchPatched__) {
         response.type === "opaqueredirect" ||
         status === 0
       ) {
-        addLog(
-          "cors",
-          `Browser returned an opaque response`,
+        pushDebugLog(
+          "web",
           "error",
-          `Request: ${method} ${url}\nCross-origin: ${crossOrigin}\nResponse type: ${response.type}\nReadable headers: ${readableHeaders}`,
+          `Browser returned an opaque response: ${method} ${url}`,
+          `Cross-origin: ${crossOrigin}\nResponse type: ${response.type}\nReadable headers: ${readableHeaders}`,
+          "network",
         );
       } else if (!response.ok) {
-        addLog(
-          "api-error",
-          `${method} ${url} - ${status} (${duration}ms)`,
+        pushDebugLog(
+          "web",
           "error",
+          `${method} ${url} - ${status} (${duration}ms)`,
           `Cross-origin: ${crossOrigin}\nResponse type: ${response.type}\nReadable headers: ${readableHeaders}`,
-          status,
-          duration,
+          "network",
         );
       } else {
         return response;
@@ -364,38 +285,26 @@ if (!patchedWindow.__evenMessagesFetchPatched__) {
         (errorMessage === "Failed to fetch" ||
           errorMessage.includes("Load failed"))
       ) {
-        addLog(
-          "cors",
-          `Request failed before a response was available`,
+        pushDebugLog(
+          "web",
           "error",
-          `Request: ${method} ${url}\nDuration: ${duration}ms\nCross-origin: ${crossOrigin}\n\nError type: ${errorName}\nError: ${errorDetails}\n\nLikely causes:\n1. Browser/WebView blocked the request before it reached the app\n2. CORS preflight failed\n3. Local network access to Beeper is restricted\n4. The Beeper Desktop API is not reachable`,
+          `Request failed before a response was available: ${method} ${url}`,
+          `Duration: ${duration}ms\nCross-origin: ${crossOrigin}\n\nError type: ${errorName}\nError: ${errorDetails}\n\nLikely causes:\n1. Browser/WebView blocked the request before it reached the app\n2. CORS preflight failed\n3. Local network access to Beeper is restricted\n4. The Beeper Desktop API is not reachable`,
+          "network",
         );
       } else {
-        addLog(
-          "api-error",
-          `${method} ${url} - ERROR: ${errorMessage}`,
+        pushDebugLog(
+          "web",
           "error",
+          `${method} ${url} - ERROR: ${errorMessage}`,
           `Duration: ${duration}ms\nCross-origin: ${crossOrigin}\nError type: ${errorName}\nDetails: ${errorDetails}`,
+          "network",
         );
       }
 
       throw error;
     }
   };
-}
-
-// Utility to format timestamp
-function formatTimestamp(date: Date): string {
-  return (
-    date.toLocaleTimeString("en-US", {
-      hour12: false,
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    }) +
-    "." +
-    String(date.getMilliseconds()).padStart(3, "0")
-  );
 }
 
 interface DevModeUIProps {
@@ -465,65 +374,14 @@ export function DevModeUI({
     configuredHostname !== "127.0.0.1" &&
     configuredHostname !== "::1";
 
-  // Debug logs state
-  const [showDebugLogs, setShowDebugLogs] = useState(false);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [, setNewLogCount] = useState(0);
-
-  // Subscribe to new logs
-  useEffect(() => {
-    onNewLog = (_entry: LogEntry) => {
-      setLogs([...globalLogs]);
-      if (!showDebugLogs) {
-        setNewLogCount((c) => c + 1);
-      }
-    };
-    // Load existing logs
-    setLogs([...globalLogs]);
-
-    // Add initial info
-    addLog(
-      "info",
-      `Message Lens Debug Console Initialized`,
-      "info",
-      `Origin: ${window.location.origin}`,
-    );
-
-    return () => {
-      onNewLog = null;
-    };
-  }, []);
-
-  const getLogTypeClass = (type: LogEntry["type"]) => {
-    switch (type) {
-      case "api-request":
-        return styles.logRequest;
-      case "api-response":
-        return styles.logResponse;
-      case "api-error":
-      case "cors":
-        return styles.logError;
-      case "console":
-        return styles.logConsole;
-      default:
-        return styles.logInfo;
+  // Debug console: five quick taps on the footer open the in-app console.
+  const [showDebugConsole, setShowDebugConsole] = useState(false);
+  const detectFooterTap = useMemo(() => createRapidTapDetector(), []);
+  const handleFooterTap = useCallback(() => {
+    if (detectFooterTap()) {
+      setShowDebugConsole(true);
     }
-  };
-
-  const getLogIcon = (type: LogEntry["type"]) => {
-    switch (type) {
-      case "api-request":
-        return ">";
-      case "api-response":
-        return "<";
-      case "api-error":
-        return "!";
-      case "cors":
-        return "[X]";
-      default:
-        return "*";
-    }
-  };
+  }, [detectFooterTap]);
 
   return (
     <div className={styles.container}>
@@ -723,13 +581,23 @@ export function DevModeUI({
 
       {/* Footer */}
       <footer className={styles.footer}>
-        <div className={styles.footerTopRow}>
+        <div
+          className={styles.footerTopRow}
+          onClick={handleFooterTap}
+          data-testid="footer-debug-trigger"
+        >
           <p>Message Lens</p>
-          <button className={styles.settingsButton} onClick={onOpenSettings}>
+          <button
+            className={styles.settingsButton}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenSettings?.();
+            }}
+          >
             Settings
           </button>
         </div>
-        <div className={styles.footerStatus}>
+        <div className={styles.footerStatus} onClick={handleFooterTap}>
           <span className={styles.statusBadge}>
             <span
               className={`${styles.statusDot} ${isGlassesConnected ? styles.statusOnline : styles.statusOffline}`}
@@ -764,22 +632,10 @@ export function DevModeUI({
             Speech
           </span>
         </div>
-
-        {/* <button className={styles.showLogsButton} onClick={handleToggleLogs}>
-          {showDebugLogs
-            ? "Hide logs"
-            : `Show logs${newLogCount > 0 ? ` (${newLogCount} new)` : ""}`}
-        </button> */}
       </footer>
 
-      {/* Debug Logs Panel */}
-      {showDebugLogs && (
-        <DebugLogsPanel
-          logs={logs}
-          onClose={() => setShowDebugLogs(false)}
-          getLogTypeClass={getLogTypeClass}
-          getLogIcon={getLogIcon}
-        />
+      {showDebugConsole && (
+        <DebugConsole onClose={() => setShowDebugConsole(false)} />
       )}
     </div>
   );
@@ -2238,154 +2094,6 @@ function MessagesView({
           </form>
         </>
       )}
-    </div>
-  );
-}
-
-// Format logs for clipboard copy
-function formatLogsForClipboard(logs: LogEntry[]): string {
-  return logs
-    .map((log) => {
-      const timestamp = formatTimestamp(log.timestamp);
-      const icon = getLogIconStatic(log.type);
-      let line = `${timestamp} ${icon} ${log.message}`;
-      if (log.details) {
-        line += `\n${log.details}`;
-      }
-      return line;
-    })
-    .join("\n");
-}
-
-function getLogIconStatic(type: LogEntry["type"]): string {
-  switch (type) {
-    case "api-request":
-      return ">";
-    case "api-response":
-      return "<";
-    case "api-error":
-      return "!";
-    case "cors":
-      return "[X]";
-    default:
-      return "*";
-  }
-}
-
-// Debug Logs Panel Component
-function DebugLogsPanel({
-  logs,
-  onClose,
-  getLogTypeClass,
-  getLogIcon,
-}: {
-  logs: LogEntry[];
-  onClose: () => void;
-  getLogTypeClass: (type: LogEntry["type"]) => string;
-  getLogIcon: (type: LogEntry["type"]) => string;
-}) {
-  const logsEndRef = useRef<HTMLDivElement>(null);
-  const debugContentRef = useRef<HTMLDivElement>(null);
-  const [autoScroll, setAutoScroll] = useState(true);
-  const [copySuccess, setCopySuccess] = useState(false);
-
-  const scrollToBottom = (smooth = false) => {
-    logsEndRef.current?.scrollIntoView({
-      behavior: smooth ? "smooth" : "auto",
-    });
-  };
-
-  const handleScroll = () => {
-    if (!debugContentRef.current) return;
-
-    const { scrollTop, scrollHeight, clientHeight } = debugContentRef.current;
-    const isAtBottom = scrollHeight - scrollTop - clientHeight < 50;
-
-    setAutoScroll(isAtBottom);
-  };
-
-  const handleCopy = async () => {
-    const text = formatLogsForClipboard(logs);
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopySuccess(true);
-      setTimeout(() => setCopySuccess(false), 2000);
-    } catch (err) {
-      console.error("Failed to copy logs:", err);
-    }
-  };
-
-  useEffect(() => {
-    if (autoScroll) {
-      scrollToBottom(true);
-    }
-  }, [logs.length, autoScroll]);
-
-  return (
-    <div className={styles.debugPanel}>
-      <div className={styles.debugHeader}>
-        <span className={styles.debugTitle}>Debug Console</span>
-        <div className={styles.debugActions}>
-          <button
-            className={`${styles.debugCopy} ${copySuccess ? styles.debugCopySuccess : ""}`}
-            onClick={handleCopy}
-            title="Copy all logs to clipboard"
-          >
-            {copySuccess ? "✓ Copied" : "Copy all"}
-          </button>
-          {!autoScroll && (
-            <button
-              className={styles.debugScrollBtn}
-              onClick={() => {
-                setAutoScroll(true);
-                scrollToBottom(true);
-              }}
-              title="Resume auto-scroll"
-            >
-              ↓ Auto
-            </button>
-          )}
-          <button
-            className={styles.debugClear}
-            onClick={() => (globalLogs.length = 0)}
-          >
-            Clear
-          </button>
-          <button className={styles.debugClose} onClick={onClose}>
-            Close
-          </button>
-        </div>
-      </div>
-      <div
-        className={styles.debugContent}
-        ref={debugContentRef}
-        onScroll={handleScroll}
-      >
-        {logs.length === 0 ? (
-          <div className={styles.debugEmpty}>No logs yet</div>
-        ) : (
-          logs.map((log) => (
-            <div
-              key={log.id}
-              className={`${styles.debugEntry} ${getLogTypeClass(log.type)}`}
-            >
-              <span className={styles.logTime}>
-                {formatTimestamp(log.timestamp)}
-              </span>
-              <span className={styles.logIcon}>{getLogIcon(log.type)}</span>
-              <span className={styles.logMessage}>{log.message}</span>
-              {log.details && (
-                <pre className={styles.logDetails}>{log.details}</pre>
-              )}
-            </div>
-          ))
-        )}
-        <div ref={logsEndRef} />
-      </div>
-      <div className={styles.debugFooter}>
-        <span>{logs.length} log entries</span>
-        <span>{autoScroll ? "Auto-scrolling" : "Scroll paused"}</span>
-      </div>
     </div>
   );
 }

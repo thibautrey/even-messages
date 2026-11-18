@@ -22,6 +22,10 @@ import { bindKeyboard } from "even-toolkit/keyboard";
 import { useCallback, useEffect, useState, useRef } from "react";
 
 import {
+  CreateStartUpPageContainer,
+  formatEvenHubPageContainerValidationError,
+  StartUpPageCreateResult,
+  validateEvenHubPageContainer,
   waitForEvenAppBridge,
   type EvenAppBridge,
   type EvenHubEvent,
@@ -43,6 +47,7 @@ import {
   buildInboxPage,
   buildThreadPage,
   getPlatformTag,
+  PAGE_CONTAINER,
   stripUnsupportedChars,
   type InboxModel,
   type PageSpec,
@@ -56,6 +61,7 @@ import {
   loadBeeperImageObjectUrl,
   normalizeBeeperBaseUrl,
 } from "../utils/beeperAssets";
+import { glassesLog } from "../utils/debugLog";
 import {
   isAbortError,
   maxPcmBytesForSeconds,
@@ -98,6 +104,93 @@ interface SavedState {
 
 // Bridge instance for storage
 let bridgeInstance: EvenAppBridge | null = null;
+
+const STARTUP_RESULT_NAMES: Record<number, string> = {
+  [StartUpPageCreateResult.success]: "success",
+  [StartUpPageCreateResult.invalid]: "invalid",
+  [StartUpPageCreateResult.oversize]: "oversize",
+  [StartUpPageCreateResult.outOfMemory]: "outOfMemory",
+};
+
+function describeStartupResult(result: unknown): string {
+  const numeric = Number(result);
+  return STARTUP_RESULT_NAMES[numeric] ?? `unknown(${String(result)})`;
+}
+
+/**
+ * The host requires createStartUpPageContainer before any rebuild; without it
+ * the app stays on the Even launcher and nothing reaches the glasses.
+ */
+async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
+  const startedAt = performance.now();
+  try {
+    const container = new CreateStartUpPageContainer({
+        containerTotalNum: 1,
+        textObject: [
+          new TextContainerProperty({
+            containerID: PAGE_CONTAINER.OVERLAY_ID,
+            containerName: PAGE_CONTAINER.OVERLAY_NAME,
+            xPosition: 0,
+            yPosition: 0,
+            width: GLASSES_DISPLAY_WIDTH,
+            height: GLASSES_DISPLAY_HEIGHT,
+            borderWidth: 0,
+            borderColor: 0,
+            borderRadius: 0,
+            paddingLength: 4,
+            content: "Message Lens\nStarting...",
+            isEventCapture: 1,
+          }),
+        ],
+        imageObject: [],
+        listObject: [],
+      });
+
+    // The SDK rejects invalid pages before reaching native and only logs the
+    // reason; surface it in the debug console instead of guessing.
+    const validation = validateEvenHubPageContainer(container);
+    glassesLog(
+      validation.valid ? "debug" : "error",
+      validation.valid
+        ? "Start-up page passes SDK validation"
+        : "Start-up page rejected by SDK validation",
+      validation.valid
+        ? undefined
+        : formatEvenHubPageContainerValidationError(validation),
+    );
+    if (!validation.valid) {
+      glassesLog(
+        "error",
+        "Start-up page rejected by SDK validation",
+        formatEvenHubPageContainerValidationError(validation),
+      );
+      return false;
+    }
+
+    const result = await bridge.createStartUpPageContainer(container);
+    if (!result) {
+      glassesLog("error", "createStartUpPageContainer returned no result");
+      return false;
+    }
+    // The host returns EhStartUpPageCreateResult; normalize numeric strings.
+    const name = describeStartupResult(StartUpPageCreateResult.normalize(result));
+    const outsideEvenApp = !/Even/i.test(navigator.userAgent);
+    glassesLog(
+      name === "success" ? "info" : outsideEvenApp ? "warn" : "error",
+      `Startup page: ${name} (${Math.round(performance.now() - startedAt)}ms)` +
+        (name === "success" || !outsideEvenApp
+          ? ""
+          : " - no Even host in this browser; open the app from Even"),
+    );
+    return (
+      StartUpPageCreateResult.normalize(result) ===
+      StartUpPageCreateResult.success
+    );
+  } catch (e) {
+    glassesLog("error", "createStartUpPageContainer threw", e);
+    return false;
+  }
+}
 
 async function getBridge(): Promise<EvenAppBridge | null> {
   if (bridgeInstance) return bridgeInstance;
@@ -867,6 +960,7 @@ export function GlassesUI({
   const loadChatsRef = useRef<(accountId: string | null) => Promise<void>>(
     async () => {},
   );
+  const startupPageReadyRef = useRef<boolean>(false);
   const isRenderingGlassesRef = useRef<boolean>(false);
   const pendingGlassesRenderRef = useRef<boolean>(false);
   const inboxWindowRef = useRef<{
@@ -2843,6 +2937,8 @@ export function GlassesUI({
   const flushGlassesDisplay = useCallback(async () => {
     const bridge = glassesBridgeRef.current;
     if (!bridge) {
+      // Normal in a plain browser: the Even bridge only exists in the app.
+      console.debug("[GlassesUI] No Even bridge yet; waiting for the host");
       return;
     }
     // Native reply/voice overlays own the page while they are open.
@@ -2858,6 +2954,16 @@ export function GlassesUI({
     pendingGlassesRenderRef.current = false;
 
     try {
+      if (!startupPageReadyRef.current) {
+        startupPageReadyRef.current = await createStartupPage(bridge);
+        if (!startupPageReadyRef.current) {
+          console.warn(
+            "[GlassesUI] Startup page unavailable; skipping glasses render",
+          );
+          return;
+        }
+      }
+
       const sender = ensurePageSender(bridge);
       const page = buildCurrentPage(stateRef.current, navRef.current);
       if (!page) {
@@ -2865,12 +2971,16 @@ export function GlassesUI({
       }
       const audit = auditPage(page);
       if (!audit.ok) {
-        console.warn("[GlassesUI] Page layout rejected:", audit.issues);
+        glassesLog("error", "Page layout rejected", audit.issues);
       }
 
       const result = await sender.send(page);
       if (result === "failed") {
         renderFailureCountRef.current += 1;
+        glassesLog(
+          "error",
+          `Glasses page send failed (attempt ${renderFailureCountRef.current})`,
+        );
         // A repeated failure is usually a device that rejects images: drop the
         // avatar column and render the cards full width instead.
         if (renderFailureCountRef.current >= 2 && sender.imagesEnabled) {
@@ -2878,10 +2988,13 @@ export function GlassesUI({
           pendingGlassesRenderRef.current = true;
         }
       } else {
+        if (renderFailureCountRef.current > 0) {
+          glassesLog("info", `Glasses page recovered (${result})`);
+        }
         renderFailureCountRef.current = 0;
       }
     } catch (e) {
-      console.warn("[GlassesUI] Failed to render glasses display:", e);
+      glassesLog("error", "Failed to render glasses display", e);
     } finally {
       isRenderingGlassesRef.current = false;
       if (pendingGlassesRenderRef.current) {
@@ -2892,6 +3005,20 @@ export function GlassesUI({
   }, [buildCurrentPage, ensurePageSender]);
 
   flushGlassesDisplayRef.current = flushGlassesDisplay;
+
+  // The debug console can force a fresh startup attempt when the glasses
+  // stayed on the launcher after a failed handshake.
+  useEffect(() => {
+    const retry = () => {
+      startupPageReadyRef.current = false;
+      pageSenderRef.current?.reset();
+      renderFailureCountRef.current = 0;
+      glassesLog("info", "Retrying glasses launch");
+      void flushGlassesDisplayRef.current();
+    };
+    window.addEventListener("message-lens:retry-glasses", retry);
+    return () => window.removeEventListener("message-lens:retry-glasses", retry);
+  }, []);
 
   useEffect(() => {
     navRef.current.screen = state.currentScreen;
@@ -2948,12 +3075,13 @@ export function GlassesUI({
         if (disposed) return;
 
         glassesBridgeRef.current = bridge;
+        glassesLog("info", "Even bridge ready");
         ensurePageSender(bridge);
         subscribeNativeMenu(bridge);
         unsubscribe = bridge.onEvenHubEvent(dispatch);
         setNavVersion((v) => v + 1);
       } catch (e) {
-        console.warn("[GlassesUI] Failed to initialize glasses bridge:", e);
+        glassesLog("error", "Failed to initialize glasses bridge", e);
       }
     }
 
@@ -2976,6 +3104,7 @@ export function GlassesUI({
       glassesBridgeRef.current = null;
       pageSenderRef.current = null;
       renderFailureCountRef.current = 0;
+      startupPageReadyRef.current = false;
     };
     // The handlers read live state through refs; registering once is intended.
     // eslint-disable-next-line react-hooks/exhaustive-deps

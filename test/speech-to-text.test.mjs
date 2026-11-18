@@ -698,3 +698,84 @@ test("Worker client rejects a second load failure and allows retry", async () =>
   await assert.rejects(() => client.initialize(1));
   assert.equal(attempts, 2, "a failed load must not stay memoized");
 });
+
+test("Debug console splits glasses and web logs and opens on five quick taps", async () => {
+  const debug = await import("../src/utils/debugLog.ts");
+
+  const glassesEntry = debug.pushDebugLog(
+    "glasses",
+    "error",
+    "[GlassesUI] Startup page: invalid (12ms)",
+  );
+  const webEntry = debug.pushDebugLog("web", "info", "App ready");
+  assert.equal(glassesEntry.scope, "glasses");
+  assert.equal(webEntry.scope, "web");
+  assert.deepEqual(debug.getDebugLogs("glasses").at(-1)?.scope, "glasses");
+  assert.deepEqual(debug.getDebugLogs("web").at(-1)?.scope, "web");
+
+  // Console lines from the glasses renderer are routed to the glasses tab.
+  assert.equal(
+    debug.classifyScope("[PageSender] page rejected"),
+    "glasses",
+  );
+  assert.equal(debug.classifyScope("[App] Connected to API"), "web");
+
+  // Five taps inside the window open the console once; a slow sequence does not.
+  const fast = debug.createRapidTapDetector();
+  const results = [0, 100, 200, 300, 400].map((offset) => fast(1000 + offset));
+  assert.deepEqual(results, [false, false, false, false, true]);
+
+  const slow = debug.createRapidTapDetector();
+  assert.deepEqual(
+    [0, 900, 1800, 2700, 3600, 4500].map((offset) => slow(offset)),
+    [false, false, false, false, false, false],
+  );
+
+  // After firing, the detector needs another full sequence.
+  assert.equal(fast(1000 + 450), false);
+
+  debug.clearDebugLogs("glasses");
+  assert.equal(debug.getDebugLogs("glasses").length, 0);
+
+  const devMode = readRepositoryFile("src/components/DevModeUI.tsx");
+  assert.match(devMode, /createRapidTapDetector\(\)/);
+  assert.match(devMode, /data-testid="footer-debug-trigger"/);
+  assert.match(devMode, /<DebugConsole onClose=/);
+  assert.match(devMode, /event\.stopPropagation\(\)/);
+
+  const console_ = readRepositoryFile("src/components/DebugConsole.tsx");
+  assert.match(console_, /Glasses app/);
+  assert.match(console_, /Web UI/);
+  assert.match(console_, /message-lens:retry-glasses/);
+});
+
+test("Glasses rendering creates the required start-up page first", () => {
+  const glasses = readRepositoryFile("src/glasses/GlassesUI.tsx");
+
+  assert.match(
+    glasses,
+    /bridge\.createStartUpPageContainer\(/,
+    "the host requires a start-up page before any rebuild",
+  );
+  assert.match(glasses, /StartUpPageCreateResult\.normalize\(result\)/);
+  assert.match(
+    glasses,
+    /startupPageReadyRef\.current = await createStartupPage\(bridge\)/,
+    "the first render must create the start-up page",
+  );
+  assert.match(
+    glasses,
+    /startupPageReadyRef\.current = false;[\s\S]*?void flushGlassesDisplayRef\.current\(\);/,
+    "the debug console must be able to retry the launch",
+  );
+  assert.match(glasses, /glassesLog\("error", "Failed to render glasses display"/);
+
+  // The debug capture must be installed before React mounts.
+  const main = readRepositoryFile("src/main.tsx");
+  assert.match(main, /installDebugLogCapture\(\)/);
+  assert.ok(
+    main.indexOf("installDebugLogCapture()") <
+      main.indexOf("ReactDOM.createRoot"),
+    "console capture must be installed before rendering",
+  );
+});
