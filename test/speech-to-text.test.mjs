@@ -801,8 +801,14 @@ test("Glasses start-up page retries with backoff and reacts to device status", (
   assert.match(glasses, /Glasses connected; creating start-up page/);
   assert.match(
     glasses,
-    /Glasses connection at rejection: \$\{await describeGlassesConnection\(bridge\)\}/,
+    /Glasses connection at rejection: \$\{await describeGlassesConnection\(\s*bridge,\s*\)\}/,
     "a rejected page must log the device connection state",
   );
   assert.match(glasses, /bridge\.getDeviceInfo\(\)/);
+  assert.match(
+    glasses,
+    /const STARTUP_CANDIDATES: StartupCandidate\[\] = \[/,
+    "the host rejection must be worked around by trying known layouts",
+  );
+  assert.match(glasses, /message-lens:probe-startup/);
 });

@@ -47,7 +47,6 @@ import {
   buildInboxPage,
   buildThreadPage,
   getPlatformTag,
-  PAGE_CONTAINER,
   stripUnsupportedChars,
   type InboxModel,
   type PageSpec,
@@ -105,11 +104,6 @@ interface SavedState {
 // Bridge instance for storage
 let bridgeInstance: EvenAppBridge | null = null;
 
-const STARTUP_TEXT_CONTAINER = {
-  ID: 4,
-  NAME: "startup-text",
-} as const;
-
 const STARTUP_RESULT_NAMES: Record<number, string> = {
   [StartUpPageCreateResult.success]: "success",
   [StartUpPageCreateResult.invalid]: "invalid",
@@ -126,6 +120,17 @@ function describeStartupResult(result: unknown): string {
  * The host requires createStartUpPageContainer before any rebuild; without it
  * the app stays on the Even launcher and nothing reaches the glasses.
  */
+async function getBridge(): Promise<EvenAppBridge | null> {
+  if (bridgeInstance) return bridgeInstance;
+  try {
+    bridgeInstance = await waitForEvenAppBridge();
+    return bridgeInstance;
+  } catch (e) {
+    glassesLog("warn", "Failed to get the Even bridge", e);
+    return null;
+  }
+}
+
 async function describeGlassesConnection(
   bridge: EvenAppBridge,
 ): Promise<string> {
@@ -149,107 +154,253 @@ async function describeGlassesConnection(
   }
 }
 
-async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
-  const startedAt = performance.now();
+interface StartupCandidate {
+  label: string
+  build: () => CreateStartUpPageContainer
+}
+
+function overlayContainer(id: number, name: string): TextContainerProperty {
+  return new TextContainerProperty({
+    containerID: id,
+    containerName: name,
+    xPosition: 0,
+    yPosition: 0,
+    width: GLASSES_DISPLAY_WIDTH,
+    height: GLASSES_DISPLAY_HEIGHT,
+    borderWidth: 0,
+    borderColor: 0,
+    borderRadius: 0,
+    paddingLength: 0,
+    content: "",
+    isEventCapture: 1,
+  });
+}
+
+function startupTextContainer(
+  id: number,
+  name: string,
+  brightness?: number,
+): TextContainerProperty {
+  const container = new TextContainerProperty({
+    containerID: id,
+    containerName: name,
+    xPosition: 0,
+    yPosition: 0,
+    width: GLASSES_DISPLAY_WIDTH,
+    height: GLASSES_DISPLAY_HEIGHT,
+    borderWidth: 0,
+    borderColor: 0,
+    borderRadius: 0,
+    paddingLength: 6,
+    content: "Message Lens started\nPlease continue on phone",
+    isEventCapture: 0,
+  });
+  if (brightness !== undefined) {
+    container.textColor = brightness;
+  }
+  return container;
+}
+
+/**
+ * Layouts the firmware has accepted at some point, most likely first. The host
+ * answers `invalid` without a reason, so trying the known shapes is the only
+ * way to find the one this device accepts.
+ */
+const STARTUP_CANDIDATES: StartupCandidate[] = [
+  {
+    label: "two-layers(1,2)",
+    build: () =>
+      new CreateStartUpPageContainer({
+        containerTotalNum: 2,
+        textObject: [
+          overlayContainer(1, "overlay"),
+          startupTextContainer(2, "main-text"),
+        ],
+        imageObject: [],
+        listObject: [],
+      }),
+  },
+  {
+    label: "single-layer(1)",
+    build: () =>
+      new CreateStartUpPageContainer({
+        containerTotalNum: 1,
+        textObject: [
+          new TextContainerProperty({
+            containerID: 1,
+            containerName: "overlay",
+            xPosition: 0,
+            yPosition: 0,
+            width: GLASSES_DISPLAY_WIDTH,
+            height: GLASSES_DISPLAY_HEIGHT,
+            borderWidth: 0,
+            borderColor: 0,
+            borderRadius: 0,
+            paddingLength: 6,
+            content: "Message Lens started\nPlease continue on phone",
+            isEventCapture: 1,
+          }),
+        ],
+        imageObject: [],
+        listObject: [],
+      }),
+  },
+  {
+    label: "two-layers-high-ids(10,11)",
+    build: () =>
+      new CreateStartUpPageContainer({
+        containerTotalNum: 2,
+        textObject: [
+          overlayContainer(10, "overlay"),
+          startupTextContainer(11, "main-text"),
+        ],
+        imageObject: [],
+        listObject: [],
+      }),
+  },
+  {
+    label: "two-layers-brightness(1,2)",
+    build: () =>
+      new CreateStartUpPageContainer({
+        containerTotalNum: 2,
+        textObject: [
+          overlayContainer(1, "overlay"),
+          startupTextContainer(2, "main-text", 4),
+        ],
+        imageObject: [],
+        listObject: [],
+      }),
+  },
+]
+
+let acceptedStartupLabel: string | null = null;
+let startupCandidateIndex = 0;
+let shutdownAttempted = false;
+
+/**
+ * A previous run (or a crashed session) can keep the page container alive on
+ * the device, in which case every create is refused. Closing it once per
+ * session before the first create clears that state.
+ */
+async function resetGlassesPage(bridge: EvenAppBridge): Promise<void> {
+  if (shutdownAttempted) return;
+  shutdownAttempted = true;
   try {
-    // Shape kept identical to the pre-redesign start-up page that is known to
-    // be accepted by the host: an empty capture overlay plus a text layer.
-    const container = new CreateStartUpPageContainer({
-      containerTotalNum: 2,
-      textObject: [
-        new TextContainerProperty({
-          containerID: PAGE_CONTAINER.OVERLAY_ID,
-          containerName: PAGE_CONTAINER.OVERLAY_NAME,
-          xPosition: 0,
-          yPosition: 0,
-          width: GLASSES_DISPLAY_WIDTH,
-          height: GLASSES_DISPLAY_HEIGHT,
-          borderWidth: 0,
-          borderColor: 0,
-          borderRadius: 0,
-          paddingLength: 0,
-          content: "",
-          isEventCapture: 1,
-        }),
-        new TextContainerProperty({
-          containerID: STARTUP_TEXT_CONTAINER.ID,
-          containerName: STARTUP_TEXT_CONTAINER.NAME,
-          xPosition: 0,
-          yPosition: 0,
-          width: GLASSES_DISPLAY_WIDTH,
-          height: GLASSES_DISPLAY_HEIGHT,
-          borderWidth: 0,
-          borderColor: 0,
-          borderRadius: 0,
-          paddingLength: 6,
-          content: "Message Lens started\nPlease continue on phone",
-          isEventCapture: 0,
-        }),
-      ],
-      imageObject: [],
-      listObject: [],
-    });
-
-    // The SDK rejects invalid pages before reaching native and only logs the
-    // reason; surface it in the debug console instead of guessing.
-    const validation = validateEvenHubPageContainer(container);
+    const result = await bridge.shutDownPageContainer(0);
     glassesLog(
-      validation.valid ? "debug" : "error",
-      validation.valid
-        ? "Start-up page passes SDK validation"
-        : "Start-up page rejected by SDK validation",
-      validation.valid
-        ? undefined
-        : formatEvenHubPageContainerValidationError(validation),
-    );
-    if (!validation.valid) {
-      glassesLog(
-        "error",
-        "Start-up page rejected by SDK validation",
-        formatEvenHubPageContainerValidationError(validation),
-      );
-      return false;
-    }
-
-    const result = await bridge.createStartUpPageContainer(container);
-    if (!result) {
-      glassesLog("error", "createStartUpPageContainer returned no result");
-      return false;
-    }
-    // The host returns EhStartUpPageCreateResult; normalize numeric strings.
-    const name = describeStartupResult(StartUpPageCreateResult.normalize(result));
-    const outsideEvenApp = !/Even/i.test(navigator.userAgent);
-    if (name !== "success") {
-      glassesLog(
-        "warn",
-        `Glasses connection at rejection: ${await describeGlassesConnection(bridge)}`,
-      );
-    }
-    glassesLog(
-      name === "success" ? "info" : outsideEvenApp ? "warn" : "error",
-      `Startup page: ${name} (${Math.round(performance.now() - startedAt)}ms)` +
-        (name === "success" || !outsideEvenApp
-          ? ""
-          : " - no Even host in this browser; open the app from Even"),
-    );
-    return (
-      StartUpPageCreateResult.normalize(result) ===
-      StartUpPageCreateResult.success
+      "info",
+      `Pre-create page reset: ${result === false ? "refused" : "ok"}`,
     );
   } catch (e) {
-    glassesLog("error", "createStartUpPageContainer threw", e);
-    return false;
+    glassesLog("warn", "Pre-create page reset failed", e);
   }
 }
 
-async function getBridge(): Promise<EvenAppBridge | null> {
-  if (bridgeInstance) return bridgeInstance;
+type StartupAttempt = StartUpPageCreateResult | "invalid-input" | "threw";
+
+async function submitStartupCandidate(
+  bridge: EvenAppBridge,
+  candidate: StartupCandidate,
+): Promise<StartupAttempt> {
   try {
-    bridgeInstance = await waitForEvenAppBridge();
-    return bridgeInstance;
+    const container = candidate.build();
+    const validation = validateEvenHubPageContainer(container);
+    if (!validation.valid) {
+      glassesLog(
+        "error",
+        `Start-up page ${candidate.label} rejected by the SDK validator`,
+        formatEvenHubPageContainerValidationError(validation),
+      );
+      return "invalid-input";
+    }
+    const result = await bridge.createStartUpPageContainer(container);
+    if (!result) {
+      return "threw";
+    }
+    return StartUpPageCreateResult.normalize(result);
   } catch (e) {
-    console.warn("[GlassesUI] Failed to get bridge:", e);
-    return null;
+    glassesLog("error", `Start-up page ${candidate.label} threw`, e);
+    return "threw";
+  }
+}
+
+function attemptName(attempt: StartupAttempt): string {
+  return typeof attempt === "number" ? describeStartupResult(attempt) : attempt;
+}
+
+/**
+ * The host requires createStartUpPageContainer before any rebuild; without it
+ * the app stays on the Even launcher and nothing reaches the glasses.
+ */
+async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
+  const startedAt = performance.now();
+  await resetGlassesPage(bridge);
+  const candidate =
+    STARTUP_CANDIDATES[startupCandidateIndex] ?? STARTUP_CANDIDATES[0];
+  const attempt = await submitStartupCandidate(bridge, candidate);
+  const name = attemptName(attempt);
+  const outsideEvenApp = !/Even/i.test(navigator.userAgent);
+
+  if (attempt === StartUpPageCreateResult.success) {
+    acceptedStartupLabel = candidate.label;
+    startupCandidateIndex = 0;
+    glassesLog(
+      "info",
+      `Start-up page accepted: ${candidate.label} (${Math.round(
+        performance.now() - startedAt,
+      )}ms)`,
+    );
+    return true;
+  }
+
+  glassesLog(
+    "warn",
+    `Glasses connection at rejection: ${await describeGlassesConnection(
+      bridge,
+    )}`,
+  );
+  glassesLog(
+    outsideEvenApp ? "warn" : "error",
+    `Start-up page ${candidate.label}: ${name} (${Math.round(
+      performance.now() - startedAt,
+    )}ms)` +
+      (outsideEvenApp
+        ? " - no Even host in this browser; open the app from Even"
+        : ""),
+  );
+  if (!outsideEvenApp) {
+    startupCandidateIndex += 1;
+    if (startupCandidateIndex >= STARTUP_CANDIDATES.length) {
+      startupCandidateIndex = 0;
+      glassesLog(
+        "error",
+        `Every start-up layout was rejected; last accepted this session: ${
+          acceptedStartupLabel ?? "none"
+        }`,
+      );
+    }
+  }
+  return false;
+}
+
+/** Runs every known start-up layout once, from the debug console. */
+export async function probeStartupLayouts(bridge: EvenAppBridge): Promise<void> {
+  glassesLog(
+    "info",
+    `Probing ${STARTUP_CANDIDATES.length} layouts; device: ${await describeGlassesConnection(
+      bridge,
+    )}`,
+  );
+  for (const candidate of STARTUP_CANDIDATES) {
+    const startedAt = performance.now();
+    const attempt = await submitStartupCandidate(bridge, candidate);
+    const name = attemptName(attempt);
+    glassesLog(
+      name === "success" ? "info" : "warn",
+      `Probe ${candidate.label}: ${name} (${Math.round(
+        performance.now() - startedAt,
+      )}ms)`,
+    );
   }
 }
 
@@ -3102,6 +3253,15 @@ export function GlassesUI({
       glassesLog("info", "Retrying glasses launch");
       void flushGlassesDisplayRef.current();
     };
+    const probeLayouts = async () => {
+      const bridge = glassesBridgeRef.current;
+      if (!bridge) {
+        glassesLog("warn", "Even bridge is not available yet");
+        return;
+      }
+      await probeStartupLayouts(bridge);
+    };
+
     const reportDevice = async () => {
       const bridge = glassesBridgeRef.current;
       if (!bridge) {
@@ -3116,9 +3276,11 @@ export function GlassesUI({
 
     window.addEventListener("message-lens:retry-glasses", retry);
     window.addEventListener("message-lens:device-status", reportDevice);
+    window.addEventListener("message-lens:probe-startup", probeLayouts);
     return () => {
       window.removeEventListener("message-lens:retry-glasses", retry);
       window.removeEventListener("message-lens:device-status", reportDevice);
+      window.removeEventListener("message-lens:probe-startup", probeLayouts);
     };
   }, []);
 
@@ -3228,6 +3390,7 @@ export function GlassesUI({
       pageSenderRef.current = null;
       renderFailureCountRef.current = 0;
       startupPageReadyRef.current = false;
+      shutdownAttempted = false;
       deviceStatusUnsubscribeRef.current?.();
       deviceStatusUnsubscribeRef.current = null;
       if (startupRetryTimeoutRef.current) {

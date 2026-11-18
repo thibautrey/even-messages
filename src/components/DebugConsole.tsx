@@ -140,6 +140,18 @@ export function DebugConsole({ onClose }: { onClose: () => void }) {
                 >
                   Device info
                 </button>
+                <button
+                  type="button"
+                  className={styles.action}
+                  onClick={() => {
+                    window.dispatchEvent(
+                      new Event("message-lens:probe-startup"),
+                    );
+                  }}
+                  title="Try every known start-up page layout once"
+                >
+                  Probe layouts
+                </button>
               </>
             )}
             <button
