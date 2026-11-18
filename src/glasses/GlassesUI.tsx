@@ -105,6 +105,11 @@ interface SavedState {
 // Bridge instance for storage
 let bridgeInstance: EvenAppBridge | null = null;
 
+const STARTUP_TEXT_CONTAINER = {
+  ID: 4,
+  NAME: "startup-text",
+} as const;
+
 const STARTUP_RESULT_NAMES: Record<number, string> = {
   [StartUpPageCreateResult.success]: "success",
   [StartUpPageCreateResult.invalid]: "invalid",
@@ -121,30 +126,69 @@ function describeStartupResult(result: unknown): string {
  * The host requires createStartUpPageContainer before any rebuild; without it
  * the app stays on the Even launcher and nothing reaches the glasses.
  */
+async function describeGlassesConnection(
+  bridge: EvenAppBridge,
+): Promise<string> {
+  try {
+    const device = await bridge.getDeviceInfo();
+    if (!device) {
+      return "device info unavailable";
+    }
+    const status = device.status as unknown as {
+      connectType?: string;
+      isWearing?: boolean;
+      batteryLevel?: number;
+    };
+    return [
+      `connectType=${status?.connectType ?? "unknown"}`,
+      `wearing=${String(status?.isWearing ?? "unknown")}`,
+      `battery=${status?.batteryLevel ?? "unknown"}`,
+    ].join(" ");
+  } catch (e) {
+    return `device info failed: ${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
 async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
   const startedAt = performance.now();
   try {
+    // Shape kept identical to the pre-redesign start-up page that is known to
+    // be accepted by the host: an empty capture overlay plus a text layer.
     const container = new CreateStartUpPageContainer({
-        containerTotalNum: 1,
-        textObject: [
-          new TextContainerProperty({
-            containerID: PAGE_CONTAINER.OVERLAY_ID,
-            containerName: PAGE_CONTAINER.OVERLAY_NAME,
-            xPosition: 0,
-            yPosition: 0,
-            width: GLASSES_DISPLAY_WIDTH,
-            height: GLASSES_DISPLAY_HEIGHT,
-            borderWidth: 0,
-            borderColor: 0,
-            borderRadius: 0,
-            paddingLength: 4,
-            content: "Message Lens\nStarting...",
-            isEventCapture: 1,
-          }),
-        ],
-        imageObject: [],
-        listObject: [],
-      });
+      containerTotalNum: 2,
+      textObject: [
+        new TextContainerProperty({
+          containerID: PAGE_CONTAINER.OVERLAY_ID,
+          containerName: PAGE_CONTAINER.OVERLAY_NAME,
+          xPosition: 0,
+          yPosition: 0,
+          width: GLASSES_DISPLAY_WIDTH,
+          height: GLASSES_DISPLAY_HEIGHT,
+          borderWidth: 0,
+          borderColor: 0,
+          borderRadius: 0,
+          paddingLength: 0,
+          content: "",
+          isEventCapture: 1,
+        }),
+        new TextContainerProperty({
+          containerID: STARTUP_TEXT_CONTAINER.ID,
+          containerName: STARTUP_TEXT_CONTAINER.NAME,
+          xPosition: 0,
+          yPosition: 0,
+          width: GLASSES_DISPLAY_WIDTH,
+          height: GLASSES_DISPLAY_HEIGHT,
+          borderWidth: 0,
+          borderColor: 0,
+          borderRadius: 0,
+          paddingLength: 6,
+          content: "Message Lens started\nPlease continue on phone",
+          isEventCapture: 0,
+        }),
+      ],
+      imageObject: [],
+      listObject: [],
+    });
 
     // The SDK rejects invalid pages before reaching native and only logs the
     // reason; surface it in the debug console instead of guessing.
@@ -175,6 +219,12 @@ async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
     // The host returns EhStartUpPageCreateResult; normalize numeric strings.
     const name = describeStartupResult(StartUpPageCreateResult.normalize(result));
     const outsideEvenApp = !/Even/i.test(navigator.userAgent);
+    if (name !== "success") {
+      glassesLog(
+        "warn",
+        `Glasses connection at rejection: ${await describeGlassesConnection(bridge)}`,
+      );
+    }
     glassesLog(
       name === "success" ? "info" : outsideEvenApp ? "warn" : "error",
       `Startup page: ${name} (${Math.round(performance.now() - startedAt)}ms)` +
@@ -961,6 +1011,12 @@ export function GlassesUI({
     async () => {},
   );
   const startupPageReadyRef = useRef<boolean>(false);
+  const startupAttemptRef = useRef<number>(0);
+  const startupInFlightRef = useRef<boolean>(false);
+  const startupRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const deviceStatusUnsubscribeRef = useRef<(() => void) | null>(null);
   const isRenderingGlassesRef = useRef<boolean>(false);
   const pendingGlassesRenderRef = useRef<boolean>(false);
   const inboxWindowRef = useRef<{
@@ -2950,18 +3006,44 @@ export function GlassesUI({
       return;
     }
 
+    // A pending retry owns the next attempt: unrelated re-renders must not
+    // hammer the host with more createStartUpPageContainer calls.
+    if (!startupPageReadyRef.current && startupRetryTimeoutRef.current) {
+      return;
+    }
+
     isRenderingGlassesRef.current = true;
     pendingGlassesRenderRef.current = false;
 
     try {
-      if (!startupPageReadyRef.current) {
-        startupPageReadyRef.current = await createStartupPage(bridge);
+      if (!startupPageReadyRef.current && !startupInFlightRef.current) {
+        startupInFlightRef.current = true;
+        startupPageReadyRef.current = await createStartupPage(bridge).finally(
+          () => {
+            startupInFlightRef.current = false;
+          },
+        );
         if (!startupPageReadyRef.current) {
-          console.warn(
-            "[GlassesUI] Startup page unavailable; skipping glasses render",
-          );
+          // Retry with backoff: the host rejects the page while the glasses
+          // are still connecting, and recovers once they report connected.
+          if (!startupRetryTimeoutRef.current) {
+            startupAttemptRef.current += 1;
+            const delayMs = Math.min(
+              8000,
+              500 * 2 ** (startupAttemptRef.current - 1),
+            );
+            glassesLog(
+              "info",
+              `Will retry the glasses start-up page in ${delayMs}ms (attempt ${startupAttemptRef.current})`,
+            );
+            startupRetryTimeoutRef.current = setTimeout(() => {
+              startupRetryTimeoutRef.current = null;
+              void flushGlassesDisplayRef.current();
+            }, delayMs);
+          }
           return;
         }
+        startupAttemptRef.current = 0;
       }
 
       const sender = ensurePageSender(bridge);
@@ -2992,6 +3074,10 @@ export function GlassesUI({
           glassesLog("info", `Glasses page recovered (${result})`);
         }
         renderFailureCountRef.current = 0;
+        if (startupRetryTimeoutRef.current) {
+          clearTimeout(startupRetryTimeoutRef.current);
+          startupRetryTimeoutRef.current = null;
+        }
       }
     } catch (e) {
       glassesLog("error", "Failed to render glasses display", e);
@@ -3016,8 +3102,24 @@ export function GlassesUI({
       glassesLog("info", "Retrying glasses launch");
       void flushGlassesDisplayRef.current();
     };
+    const reportDevice = async () => {
+      const bridge = glassesBridgeRef.current;
+      if (!bridge) {
+        glassesLog("warn", "Even bridge is not available yet");
+        return;
+      }
+      glassesLog(
+        "info",
+        `Device status: ${await describeGlassesConnection(bridge)}`,
+      );
+    };
+
     window.addEventListener("message-lens:retry-glasses", retry);
-    return () => window.removeEventListener("message-lens:retry-glasses", retry);
+    window.addEventListener("message-lens:device-status", reportDevice);
+    return () => {
+      window.removeEventListener("message-lens:retry-glasses", retry);
+      window.removeEventListener("message-lens:device-status", reportDevice);
+    };
   }, []);
 
   useEffect(() => {
@@ -3078,6 +3180,27 @@ export function GlassesUI({
         glassesLog("info", "Even bridge ready");
         ensurePageSender(bridge);
         subscribeNativeMenu(bridge);
+        try {
+          deviceStatusUnsubscribeRef.current = bridge.onDeviceStatusChanged(
+            (status) => {
+              if (!status?.isConnected?.()) {
+                return;
+              }
+              if (startupPageReadyRef.current) {
+                return;
+              }
+              glassesLog("info", "Glasses connected; creating start-up page");
+              startupAttemptRef.current = 0;
+              if (startupRetryTimeoutRef.current) {
+                clearTimeout(startupRetryTimeoutRef.current);
+                startupRetryTimeoutRef.current = null;
+              }
+              void flushGlassesDisplayRef.current();
+            },
+          );
+        } catch (e) {
+          glassesLog("warn", "Could not subscribe to device status", e);
+        }
         unsubscribe = bridge.onEvenHubEvent(dispatch);
         setNavVersion((v) => v + 1);
       } catch (e) {
@@ -3105,6 +3228,12 @@ export function GlassesUI({
       pageSenderRef.current = null;
       renderFailureCountRef.current = 0;
       startupPageReadyRef.current = false;
+      deviceStatusUnsubscribeRef.current?.();
+      deviceStatusUnsubscribeRef.current = null;
+      if (startupRetryTimeoutRef.current) {
+        clearTimeout(startupRetryTimeoutRef.current);
+        startupRetryTimeoutRef.current = null;
+      }
     };
     // The handlers read live state through refs; registering once is intended.
     // eslint-disable-next-line react-hooks/exhaustive-deps

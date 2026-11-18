@@ -779,3 +779,30 @@ test("Glasses rendering creates the required start-up page first", () => {
     "console capture must be installed before rendering",
   );
 });
+
+test("Glasses start-up page retries with backoff and reacts to device status", () => {
+  const glasses = readRepositoryFile("src/glasses/GlassesUI.tsx");
+
+  assert.match(
+    glasses,
+    /startupRetryTimeoutRef\.current = setTimeout\(/,
+    "a rejected start-up page must be retried instead of looping immediately",
+  );
+  assert.match(
+    glasses,
+    /Math\.min\(\s*8000,\s*500 \* 2 \*\* \(startupAttemptRef\.current - 1\),\s*\)/,
+    "retries must back off instead of hammering the host",
+  );
+  assert.match(
+    glasses,
+    /bridge\.onDeviceStatusChanged\(/,
+    "the app must retry as soon as the glasses report connected",
+  );
+  assert.match(glasses, /Glasses connected; creating start-up page/);
+  assert.match(
+    glasses,
+    /Glasses connection at rejection: \$\{await describeGlassesConnection\(bridge\)\}/,
+    "a rejected page must log the device connection state",
+  );
+  assert.match(glasses, /bridge\.getDeviceInfo\(\)/);
+});

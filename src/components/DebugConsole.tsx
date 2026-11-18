@@ -115,18 +115,32 @@ export function DebugConsole({ onClose }: { onClose: () => void }) {
           </div>
           <div className={styles.actions}>
             {scope === "glasses" && (
-              <button
-                type="button"
-                className={styles.action}
-                onClick={() => {
-                  window.dispatchEvent(
-                    new Event("message-lens:retry-glasses"),
-                  );
-                }}
-                title="Recreate the start-up page and redraw the glasses"
-              >
-                Retry glasses
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={styles.action}
+                  onClick={() => {
+                    window.dispatchEvent(
+                      new Event("message-lens:retry-glasses"),
+                    );
+                  }}
+                  title="Recreate the start-up page and redraw the glasses"
+                >
+                  Retry glasses
+                </button>
+                <button
+                  type="button"
+                  className={styles.action}
+                  onClick={() => {
+                    window.dispatchEvent(
+                      new Event("message-lens:device-status"),
+                    );
+                  }}
+                  title="Log the current glasses connection state"
+                >
+                  Device info
+                </button>
+              </>
             )}
             <button
               type="button"
