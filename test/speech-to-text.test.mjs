@@ -790,18 +790,28 @@ test("Start-up attempts wait for a live glasses link", () => {
 
   assert.match(
     glasses,
-    /async function isGlassesConnected\(bridge: EvenAppBridge\)/,
-    "the link state must be probed before creating the start-up page",
+    /async function getGlassesLinkState\(bridge: EvenAppBridge\): Promise<LinkState>/,
+    "the link state must distinguish connected, connecting and unreported",
   );
   assert.match(
     glasses,
-    /if \(!\(await isGlassesConnected\(bridge\)\)\) \{[\s\S]*?return "deferred";/,
+    /if \(link === "connecting"\) \{[\s\S]*?return "deferred";/,
     "a page must not be sent while the glasses are still connecting",
   );
   assert.match(
     glasses,
-    /step === "deferred"[\s\S]*?STARTUP_CONNECT_POLL_MS/,
-    "the deferred state retries on its own, without using the rejection backoff",
+    /if \(link === "unknown"\) \{[\s\S]*?return "unknown-link";/,
+    "an unreported host must still attempt, without burning the layout rotation",
+  );
+  assert.match(
+    glasses,
+    /MAX_UNKNOWN_LINK_ATTEMPTS/,
+    "an unreported host that keeps refusing must eventually rotate and give up",
+  );
+  assert.match(
+    glasses,
+    /step === "deferred" \|\| step === "unknown-link"[\s\S]*?\}, nextStartupPollDelayMs\);/,
+    "both early states retry on their own, without using the rejection backoff",
   );
   assert.match(
     glasses,

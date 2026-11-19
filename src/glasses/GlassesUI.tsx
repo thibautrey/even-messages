@@ -155,26 +155,35 @@ async function describeGlassesConnection(
 }
 
 /**
- * True when the glasses report a live link.
+ * Link readiness, as far as the host lets us know it.
  *
  * The host answers `invalid` to every page container while the link is still
- * being established, so a start-up attempt made during `connecting` is wasted
- * and, worse, uses up one layout of the rotation.
+ * being established, so an attempt made during `connecting` is wasted and uses
+ * up one layout of the rotation. Some hosts never answer `getDeviceInfo()`
+ * (it stays `null` for the whole session), and refusing to try in that case
+ * would block the app forever — `unknown` therefore still attempts, just
+ * without consuming the layout rotation.
  */
-async function isGlassesConnected(bridge: EvenAppBridge): Promise<boolean> {
+type LinkState = "connected" | "connecting" | "unknown";
+
+async function getGlassesLinkState(bridge: EvenAppBridge): Promise<LinkState> {
   try {
     const device = await bridge.getDeviceInfo();
     const status = device?.status as unknown as {
       connectType?: string;
       isConnected?: () => boolean;
     };
-    if (typeof status?.isConnected === "function") {
-      return status.isConnected();
+    if (!status) {
+      return "unknown";
     }
-    return status?.connectType === "connected";
+    if (typeof status.isConnected === "function") {
+      return status.isConnected() ? "connected" : "connecting";
+    }
+    if (status.connectType === "connected") return "connected";
+    if (!status.connectType) return "unknown";
+    return "connecting";
   } catch {
-    // Unknown is treated as "not ready": the next status event retries.
-    return false;
+    return "unknown";
   }
 }
 
@@ -347,13 +356,51 @@ let startupGaveUp = false;
 /**
  * Outcome of one start-up step.
  *
- * `deferred` means nothing was sent because the link was not live yet; the next
- * device-status event owns the next attempt, so no timer is armed for it.
+ * - `ready`: the host accepted the page.
+ * - `deferred`: nothing was sent because the link reports `connecting`.
+ * - `unknown-link`: a page was sent without knowing the link state; a rejection
+ *   then must not count as a layout rejection, since it is probably just early.
+ * - `rejected`: the host refused a layout while the link was known to be live.
  */
-type StartupStep = "ready" | "deferred" | "rejected";
+type StartupStep = "ready" | "deferred" | "unknown-link" | "rejected";
 
-/** How often to re-check the link while the glasses are still connecting. */
+/** Last deferral state written to the debug console, to avoid log floods. */
+let lastDeferralState: string | null = null;
+
+/**
+ * A slow connection polls for tens of seconds; repeating the same line every
+ * 1.5s buries the useful lines, so only a change is logged at debug level and
+ * the first occurrence is kept visible.
+ */
+function logStartupDeferral(state: string): void {
+  if (state === lastDeferralState) return;
+  lastDeferralState = state;
+  glassesLog("debug", `Start-up page deferred: ${state}`);
+}
+
+/** Re-check interval while the link reports `connecting`. */
 const STARTUP_CONNECT_POLL_MS = 1500;
+/**
+ * Slow re-check used once an unreported host has refused every layout: keep
+ * trying, but do not spend ~14s of host time on each rotation.
+ */
+const STARTUP_UNKNOWN_POLL_MS = 8000;
+/** Delay the next flush must wait, chosen by the last start-up step. */
+let nextStartupPollDelayMs = STARTUP_CONNECT_POLL_MS;
+/**
+ * After this many rejections with an unreported link, stop assuming "too early"
+ * and let the rotation advance: an unreported host that refuses every attempt
+ * must still end in a give-up instead of polling the host forever.
+ */
+const MAX_UNKNOWN_LINK_ATTEMPTS = 5;
+let unknownLinkAttempts = 0;
+/**
+ * Set once the host has ever reported a live link. Until then a rejected page
+ * proves nothing (the host may simply not be ready), so the rotation must not
+ * end in a give-up: that would leave the glasses on the launcher until a manual
+ * relaunch.
+ */
+let sawConnectedLink = false;
 /**
  * The device reports "connected" on a timer, so a give-up may only be reviewed
  * a few times before it needs an explicit relaunch; otherwise a device that
@@ -363,14 +410,17 @@ const MAX_STARTUP_RESUMES = 3;
 let startupResumeCount = 0;
 
 async function createStartupPage(bridge: EvenAppBridge): Promise<StartupStep> {
-  if (!(await isGlassesConnected(bridge))) {
+  const link = await getGlassesLinkState(bridge);
+  if (link === "connecting") {
     // Not a rejection: the host refuses pages until the link is live, so do not
     // consume a candidate or a retry step here.
-    glassesLog(
-      "debug",
-      `Start-up page deferred: ${await describeGlassesConnection(bridge)}`,
-    );
+    logStartupDeferral(await describeGlassesConnection(bridge));
+    nextStartupPollDelayMs = STARTUP_CONNECT_POLL_MS;
     return "deferred";
+  }
+
+  if (link === "connected") {
+    sawConnectedLink = true;
   }
 
   const startedAt = performance.now();
@@ -382,6 +432,7 @@ async function createStartupPage(bridge: EvenAppBridge): Promise<StartupStep> {
   if (attempt === StartUpPageCreateResult.success) {
     acceptedStartupLabel = candidate.label;
     startupCandidateIndex = 0;
+    unknownLinkAttempts = 0;
     glassesLog(
       "info",
       `Start-up page accepted: ${candidate.label} (${Math.round(
@@ -403,10 +454,33 @@ async function createStartupPage(bridge: EvenAppBridge): Promise<StartupStep> {
       performance.now() - startedAt,
     )}ms)`,
   );
+  if (link === "unknown") {
+    // The host never reported the device, so an early rejection is expected and
+    // proves nothing about the layout: retry the same one a few times before
+    // letting the rotation advance anyway.
+    unknownLinkAttempts += 1;
+    if (unknownLinkAttempts <= MAX_UNKNOWN_LINK_ATTEMPTS) {
+      nextStartupPollDelayMs = STARTUP_CONNECT_POLL_MS;
+      return "unknown-link";
+    }
+  }
   // Every layout is tried in turn; the one this device accepts is remembered.
   startupCandidateIndex =
     (startupCandidateIndex + 1) % STARTUP_CANDIDATES.length;
   if (startupCandidateIndex === 0) {
+    if (!sawConnectedLink) {
+      // The host never confirmed a link, so nothing about these rejections is
+      // final: keep retrying at a slow pace instead of giving up.
+      glassesLog(
+        "warn",
+        `Every start-up layout was rejected while the link state is unknown; retrying every ${Math.round(
+          STARTUP_UNKNOWN_POLL_MS / 1000,
+        )}s (Relaunch glasses forces a fresh attempt)`,
+      );
+      unknownLinkAttempts = 0;
+      nextStartupPollDelayMs = STARTUP_UNKNOWN_POLL_MS;
+      return "unknown-link";
+    }
     glassesLog(
       "error",
       `Every start-up layout was rejected; last accepted this session: ${
@@ -3212,15 +3286,15 @@ export function GlassesUI({
           startupInFlightRef.current = false;
         });
         startupPageReadyRef.current = step === "ready";
-        if (step === "deferred") {
-          // The link is not live yet: poll cheaply and keep the backoff
-          // schedule untouched, because the host rejects every page until the
-          // glasses finish connecting.
+        if (step === "deferred" || step === "unknown-link") {
+          // Nothing about the rejection is trustworthy yet (the link is
+          // connecting, or the host never reported the device). Poll quickly and
+          // keep both the layout rotation and the backoff schedule untouched.
           if (!startupRetryTimeoutRef.current) {
             startupRetryTimeoutRef.current = setTimeout(() => {
               startupRetryTimeoutRef.current = null;
               void flushGlassesDisplayRef.current();
-            }, STARTUP_CONNECT_POLL_MS);
+            }, nextStartupPollDelayMs);
           }
           return;
         }
