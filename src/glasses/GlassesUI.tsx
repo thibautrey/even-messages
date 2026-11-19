@@ -154,6 +154,30 @@ async function describeGlassesConnection(
   }
 }
 
+/**
+ * True when the glasses report a live link.
+ *
+ * The host answers `invalid` to every page container while the link is still
+ * being established, so a start-up attempt made during `connecting` is wasted
+ * and, worse, uses up one layout of the rotation.
+ */
+async function isGlassesConnected(bridge: EvenAppBridge): Promise<boolean> {
+  try {
+    const device = await bridge.getDeviceInfo();
+    const status = device?.status as unknown as {
+      connectType?: string;
+      isConnected?: () => boolean;
+    };
+    if (typeof status?.isConnected === "function") {
+      return status.isConnected();
+    }
+    return status?.connectType === "connected";
+  } catch {
+    // Unknown is treated as "not ready": the next status event retries.
+    return false;
+  }
+}
+
 interface StartupCandidate {
   label: string
   build: () => CreateStartUpPageContainer
@@ -320,7 +344,35 @@ let startupCandidateIndex = 0;
 /** Set after a full rotation fails: stop retrying until asked to relaunch. */
 let startupGaveUp = false;
 
-async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
+/**
+ * Outcome of one start-up step.
+ *
+ * `deferred` means nothing was sent because the link was not live yet; the next
+ * device-status event owns the next attempt, so no timer is armed for it.
+ */
+type StartupStep = "ready" | "deferred" | "rejected";
+
+/** How often to re-check the link while the glasses are still connecting. */
+const STARTUP_CONNECT_POLL_MS = 1500;
+/**
+ * The device reports "connected" on a timer, so a give-up may only be reviewed
+ * a few times before it needs an explicit relaunch; otherwise a device that
+ * rejects every layout would rotate forever.
+ */
+const MAX_STARTUP_RESUMES = 3;
+let startupResumeCount = 0;
+
+async function createStartupPage(bridge: EvenAppBridge): Promise<StartupStep> {
+  if (!(await isGlassesConnected(bridge))) {
+    // Not a rejection: the host refuses pages until the link is live, so do not
+    // consume a candidate or a retry step here.
+    glassesLog(
+      "debug",
+      `Start-up page deferred: ${await describeGlassesConnection(bridge)}`,
+    );
+    return "deferred";
+  }
+
   const startedAt = performance.now();
   const candidate =
     STARTUP_CANDIDATES[startupCandidateIndex] ?? STARTUP_CANDIDATES[0];
@@ -336,7 +388,7 @@ async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
         performance.now() - startedAt,
       )}ms)`,
     );
-    return true;
+    return "ready";
   }
 
   glassesLog(
@@ -363,7 +415,7 @@ async function createStartupPage(bridge: EvenAppBridge): Promise<boolean> {
     );
     startupGaveUp = true;
   }
-  return false;
+  return "rejected";
 }
 
 /** Runs every known start-up layout once, from the debug console. */
@@ -3154,12 +3206,24 @@ export function GlassesUI({
         return;
       }
       if (!startupPageReadyRef.current && !startupInFlightRef.current) {
+        let step: StartupStep = "deferred";
         startupInFlightRef.current = true;
-        startupPageReadyRef.current = await createStartupPage(bridge).finally(
-          () => {
-            startupInFlightRef.current = false;
-          },
-        );
+        step = await createStartupPage(bridge).finally(() => {
+          startupInFlightRef.current = false;
+        });
+        startupPageReadyRef.current = step === "ready";
+        if (step === "deferred") {
+          // The link is not live yet: poll cheaply and keep the backoff
+          // schedule untouched, because the host rejects every page until the
+          // glasses finish connecting.
+          if (!startupRetryTimeoutRef.current) {
+            startupRetryTimeoutRef.current = setTimeout(() => {
+              startupRetryTimeoutRef.current = null;
+              void flushGlassesDisplayRef.current();
+            }, STARTUP_CONNECT_POLL_MS);
+          }
+          return;
+        }
         if (!startupPageReadyRef.current && !startupGaveUp) {
           // Retry with backoff: the host rejects the page while the glasses
           // are still connecting, and recovers once they report connected.
@@ -3237,6 +3301,7 @@ export function GlassesUI({
       startupPageReadyRef.current = false;
       startupCandidateIndex = 0;
       startupGaveUp = false;
+      startupResumeCount = 0;
       pageSenderRef.current?.reset();
       renderFailureCountRef.current = 0;
       if (startupRetryTimeoutRef.current) {
@@ -3357,8 +3422,21 @@ export function GlassesUI({
               if (startupPageReadyRef.current) {
                 return;
               }
-              // Initial connection is not a reason to bypass a give-up: the
-              // device reports connected on every retry, which would loop.
+              // A fresh link is a new chance: the host rejects pages only while
+              // the glasses are connecting, so a give-up from a previous link
+              // must not survive a reconnect (it would need a manual relaunch).
+              if (startupGaveUp) {
+                if (startupResumeCount >= MAX_STARTUP_RESUMES) {
+                  return;
+                }
+                startupResumeCount += 1;
+                startupGaveUp = false;
+                startupCandidateIndex = 0;
+                glassesLog(
+                  "info",
+                  `Glasses reconnected; resuming the start-up sequence (${startupResumeCount}/${MAX_STARTUP_RESUMES})`,
+                );
+              }
               glassesLog("info", "Glasses connected; creating start-up page");
               startupAttemptRef.current = 0;
               if (startupRetryTimeoutRef.current) {

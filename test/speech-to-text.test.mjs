@@ -760,8 +760,13 @@ test("Glasses rendering creates the required start-up page first", () => {
   assert.match(glasses, /StartUpPageCreateResult\.normalize\(result\)/);
   assert.match(
     glasses,
-    /startupPageReadyRef\.current = await createStartupPage\(bridge\)/,
+    /step = await createStartupPage\(bridge\)/,
     "the first render must create the start-up page",
+  );
+  assert.match(
+    glasses,
+    /startupPageReadyRef\.current = step === "ready"/,
+    "only an accepted page marks the start-up as done",
   );
   assert.match(
     glasses,
@@ -777,6 +782,31 @@ test("Glasses rendering creates the required start-up page first", () => {
     main.indexOf("installDebugLogCapture()") <
       main.indexOf("ReactDOM.createRoot"),
     "console capture must be installed before rendering",
+  );
+});
+
+test("Start-up attempts wait for a live glasses link", () => {
+  const glasses = readRepositoryFile("src/glasses/GlassesUI.tsx");
+
+  assert.match(
+    glasses,
+    /async function isGlassesConnected\(bridge: EvenAppBridge\)/,
+    "the link state must be probed before creating the start-up page",
+  );
+  assert.match(
+    glasses,
+    /if \(!\(await isGlassesConnected\(bridge\)\)\) \{[\s\S]*?return "deferred";/,
+    "a page must not be sent while the glasses are still connecting",
+  );
+  assert.match(
+    glasses,
+    /step === "deferred"[\s\S]*?STARTUP_CONNECT_POLL_MS/,
+    "the deferred state retries on its own, without using the rejection backoff",
+  );
+  assert.match(
+    glasses,
+    /MAX_STARTUP_RESUMES/,
+    "a reconnect must not re-run a full rotation forever",
   );
 });
 
