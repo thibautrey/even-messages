@@ -19,7 +19,7 @@ import {
   type ThreadModel,
 } from "../glasses/inboxLayout";
 
-const FONT_SIZE = 22;
+const FONT_SIZE = 16;
 const FONT = `${FONT_SIZE}px "Courier New", monospace`;
 
 const DEMO_INBOX: InboxModel[] = [
@@ -122,6 +122,10 @@ function drawBoxes(ctx: CanvasRenderingContext2D, page: PageSpec) {
         : text.brightness >= 3
           ? "#8ce08c"
           : "#4f9e4f";
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(text.x, text.y, text.width, text.height);
+    ctx.clip();
     lines.forEach((line, index) => {
       ctx.fillText(
         line,
@@ -129,6 +133,7 @@ function drawBoxes(ctx: CanvasRenderingContext2D, page: PageSpec) {
         text.y + text.padding + index * LINE_HEIGHT + FONT_SIZE,
       );
     });
+    ctx.restore();
   }
 
   for (const image of page.images) {

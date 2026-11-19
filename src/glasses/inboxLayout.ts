@@ -45,11 +45,15 @@ export const INBOX_CARD_W = GLASSES_WIDTH - 16;
 export const INBOX_AVATAR_SIZE = 44;
 export const INBOX_AVATAR_X = 12;
 export const INBOX_AVATAR_GAP = 8;
-/** Character columns available inside a card (firmware fullwidth cells). */
-export const INBOX_COLUMNS = 26;
-export const INBOX_AVATAR_COLUMNS = 23;
+/**
+ * Character columns per line. The G2 font is proportional, so these are wrap
+ * estimates only: ~9.7px per ASCII character across the 576px display.
+ * (Fullwidth CJK cells are 21px wide and made every line look huge.)
+ */
+export const INBOX_COLUMNS = 52;
+export const INBOX_AVATAR_COLUMNS = 46;
 /** Full-width page columns (header/footer span 576px). */
-export const PAGE_COLUMNS = 27;
+export const PAGE_COLUMNS = 52;
 
 /** Thread bubbles. */
 export const THREAD_AREA_Y = HEADER_H + 2;
@@ -64,11 +68,11 @@ export const THREAD_BUBBLE_MAX_W = 496;
 export const THREAD_BUBBLE_MIN_W = 150;
 /**
  * Character columns inside a bubble, derived from the widest bubble so text is
- * never clipped: (496 - 2*2 padding - 6 border slack) / 21px glyph pitch = 23.
+ * never clipped: (496 - 2*2 padding - 6 border slack) / 9.7px glyph pitch = 48.
  */
-export const THREAD_COLUMNS = 23;
-/** Horizontal pitch of one fullwidth glyph on the G2 at the default font. */
-export const CHAR_WIDTH = 21;
+export const THREAD_COLUMNS = 44;
+/** Approximate horizontal pitch of one ASCII glyph on the G2. */
+export const CHAR_WIDTH = 9.7;
 
 /** Media thumbnails drawn inside the thread (first frame of GIF/video). */
 export const THREAD_MEDIA_HEIGHT = 78;
@@ -197,7 +201,11 @@ export const threadMediaContainerName = (index: number) =>
 
 /**
  * Convert ASCII to fullwidth so the proportional G2 font renders every
- * character in a fixed-width cell. Required for manual column alignment.
+ * character in a fixed-width cell (21px per glyph).
+ *
+ * No longer used for rendered pages: at 21px per glyph only ~27 characters fit
+ * on a 576px line, which is why the earlier build looked enormous on the
+ * glasses. Kept for tests and for callers that need exact column alignment.
  */
 export function toFullwidth(str: string): string {
   return str.replace(/[\x20-\x7E]/g, (ch) =>
@@ -367,6 +375,21 @@ export function alignRow(
   return leftText + " ".repeat(gap) + rightText;
 }
 
+/**
+ * Inline row used on the proportional G2 font: no padding-based alignment,
+ * because glyph widths vary. The right-hand value simply follows the left one.
+ */
+export function joinRow(
+  left: string,
+  right: string,
+  columns: number,
+): string {
+  const cleanLeft = stripUnsupportedChars(left);
+  const cleanRight = stripUnsupportedChars(right);
+  if (!cleanRight) return clip(cleanLeft, columns);
+  return clip(`${cleanLeft}  ${cleanRight}`.trim(), columns);
+}
+
 /** Centered row inside a fixed column width. */
 export function centerRow(left: string, right: string, columns: number): string {
   const clipped = clip(`${left}${right}`, columns);
@@ -504,9 +527,7 @@ function statusCard(
     y: INBOX_CARD_Y,
     width: INBOX_CARD_W,
     height: 120,
-    content: toFullwidth(
-      `${centerRow(title, "", columns)}\n\n${centerRow(detail, "", columns)}`,
-    ),
+    content: `${clip(title, columns)}\n\n${clip(detail, columns)}`,
     borderWidth: 1,
     borderColor: 8,
     borderRadius: 8,
@@ -577,10 +598,10 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
       const chat = options.chats[globalIndex];
       const selected = globalIndex === options.highlightedIndex;
       const rowY = INBOX_CARD_Y + i * (INBOX_CARD_H + INBOX_CARD_GAP);
-      const marker = selected ? "\u25B8" : " ";
+      const marker = selected ? "\u25B6" : " ";
       const tag = getPlatformTag(chat.accountId);
       const time = formatRelativeTime(chat.lastActivity, now);
-      const badge = chat.unreadCount > 0 ? `${chat.unreadCount}` : "";
+      const badge = chat.unreadCount > 0 ? `${chat.unreadCount} new` : "";
       const preview = buildEmptyPreview(chat);
       const nameBudget = Math.max(
         4,
@@ -588,8 +609,8 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
       );
       const name = truncateName(chat.title || "Unknown", nameBudget);
 
-      const line1 = alignRow(`${marker} ${name} ${tag}`, time, columns);
-      const line2 = alignRow(`  ${preview}`, badge, columns);
+      const line1 = joinRow(`${marker} ${name}`, `${tag}`.trim(), columns);
+      const line2 = joinRow(`${preview}`, `${time}${badge ? `  ${badge}` : ""}`, columns);
 
       texts.push({
         kind: "text",
@@ -603,7 +624,7 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
           ? INBOX_CARD_W - INBOX_AVATAR_SIZE - INBOX_AVATAR_GAP
           : INBOX_CARD_W,
         height: INBOX_CARD_H,
-        content: toFullwidth(`${line1}\n${line2}`),
+        content: `${line1}\n${line2}`,
         borderWidth: 1,
         borderColor: 9,
         borderRadius: 6,
@@ -639,16 +660,17 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
     y: FOOTER_Y,
     width: GLASSES_WIDTH,
     height: FOOTER_H,
-    content: toFullwidth(alignRow(footerHints.join(" "), "", PAGE_COLUMNS)),
+    content: clip(footerHints.join("   "), PAGE_COLUMNS),
     borderWidth: 0,
     borderColor: 0,
     borderRadius: 0,
-    padding: 2,
+    padding: 0,
     brightness: 2,
     capture: false,
   });
 
-  texts.push(overlaySpec());
+  // The capture container goes first so the cards are drawn on top of it.
+  texts.unshift(overlaySpec());
 
   const upgradeableIds = visibleCount > 0
     ? Array.from({ length: visibleCount }, (_, i) => inboxCardContainerId(i))
@@ -687,6 +709,22 @@ function buildInboxMenu(options: InboxPageOptions): MenuItemSpec[] {
   return items;
 }
 
+/**
+ * Full-screen text container that owns input.
+ *
+ * The firmware only reports swipes as SCROLL_TOP_EVENT / SCROLL_BOTTOM_EVENT
+ * when the capturing text container has content taller than its own box; an
+ * empty container never scrolls, which is why the inbox could not move past the
+ * first conversation. The overlay therefore holds blank lines one line taller
+ * than the display and is drawn at brightness 0, so nothing is visible.
+ *
+ * It is listed first: containers paint in order, so every card, bubble and
+ * picture stays visible on top of it.
+ */
+const OVERLAY_SCROLL_LINES = 11; // 11 * 27px = 297px, just past the 288px box
+const OVERLAY_SCROLL_CONTENT = Array(OVERLAY_SCROLL_LINES)
+  .fill("\u3000")
+  .join("\n");
 function overlaySpec(): TextBoxSpec {
   return {
     kind: "text",
@@ -696,7 +734,7 @@ function overlaySpec(): TextBoxSpec {
     y: 0,
     width: GLASSES_WIDTH,
     height: GLASSES_HEIGHT,
-    content: "",
+    content: OVERLAY_SCROLL_CONTENT,
     borderWidth: 0,
     borderColor: 0,
     borderRadius: 0,
@@ -752,14 +790,14 @@ export function buildBubbleLines(
   withMedia: boolean = true,
 ): string[] {
   const msg = messages[index];
-  const marker = selectedRendered ? "\u25B8 " : "";
+  const marker = selectedRendered ? "\u25B6 " : "";
   const showName = !msg.isSender && !isSameSpeaker(messages[index - 1], msg);
   const name = truncateName(msg.senderName || msg.senderID || "Unknown", 12);
   const time = formatClockTime(msg.timestamp);
 
   // A picture replaces the body text: the frame is drawn under this header.
   if (hasBubblePhoto(msg) && withMedia) {
-    return [alignRow(`${marker}${showName ? name : ""}`.trimEnd(), time, columns)];
+    return [joinRow(`${marker}${showName ? name : ""}`.trim(), time, columns)];
   }
 
   const body = wrapColumns(
@@ -770,7 +808,7 @@ export function buildBubbleLines(
 
   const lines: string[] = [];
   if (showName) {
-    lines.push(alignRow(`${marker}${name}`, time, columns));
+    lines.push(joinRow(`${marker}${name}`, time, columns));
     bodyLines.forEach((line) => lines.push(line));
     return lines;
   }
@@ -783,9 +821,9 @@ export function buildBubbleLines(
   // gets its own small line so text is never truncated.
   const lastIndex = lines.length - 1;
   if (lines[lastIndex].length + time.length + 1 <= columns) {
-    lines[lastIndex] = alignRow(lines[lastIndex].trimEnd(), time, columns);
+    lines[lastIndex] = joinRow(lines[lastIndex].trim(), time, columns);
   } else {
-    lines.push(alignRow("", time, columns));
+    lines.push(joinRow("", time, columns));
   }
 
   return lines;
@@ -908,7 +946,7 @@ export function packThreadBubbles(
       width,
       height,
       lines: contentLines.length,
-      content: toFullwidth(contentLines.join("\n")),
+      content: contentLines.join("\n"),
       isSender,
       selected: selectedBubble,
       media,
@@ -948,6 +986,7 @@ export function buildThreadPage(options: ThreadPageOptions): PageSpec {
     ? `${options.platformTag}  ${options.messages.length > 0 ? `${Math.min(options.selectedIndex + 1, options.messages.length)}/${options.messages.length}` : ""}`.trim()
     : "";
 
+  texts.push(overlaySpec());
   texts.push({
     kind: "text",
     id: PAGE_CONTAINER.HEADER_ID,
@@ -956,11 +995,11 @@ export function buildThreadPage(options: ThreadPageOptions): PageSpec {
     y: HEADER_Y,
     width: GLASSES_WIDTH,
     height: HEADER_H,
-    content: toFullwidth(alignRow(headerLeft, headerRight, PAGE_COLUMNS)),
+    content: joinRow(headerLeft, headerRight, PAGE_COLUMNS),
     borderWidth: 0,
     borderColor: 0,
     borderRadius: 0,
-    padding: 2,
+    padding: 0,
     brightness: 4,
     capture: false,
   });
@@ -1044,16 +1083,14 @@ export function buildThreadPage(options: ThreadPageOptions): PageSpec {
     y: FOOTER_Y,
     width: GLASSES_WIDTH,
     height: FOOTER_H,
-    content: toFullwidth(alignRow(footerHints.join(" "), "", PAGE_COLUMNS)),
+    content: clip(footerHints.join("   "), PAGE_COLUMNS),
     borderWidth: 0,
     borderColor: 0,
     borderRadius: 0,
-    padding: 2,
+    padding: 0,
     brightness: 2,
     capture: false,
   });
-
-  texts.push(overlaySpec());
 
   return {
     texts,

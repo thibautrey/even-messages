@@ -21,6 +21,7 @@ const {
   packThreadBubbles,
   fromFullwidth,
   stripUnsupportedChars,
+  GLASSES_HEIGHT,
   GLASSES_WIDTH,
   INBOX_CARD_COUNT,
   MAX_PAGE_CONTAINERS,
@@ -196,7 +197,7 @@ test("inbox page renders bordered cards with avatars and metadata", () => {
 
   const selected = cards.find((card) => card.brightness === 4);
   assert.ok(selected, "selected card is highlighted");
-  assert.ok(fromFullwidth(selected.content).includes("\u25B8"));
+  assert.ok(fromFullwidth(selected.content).includes("\u25B6"));
   assert.ok(fromFullwidth(cards[0].content).includes("WA"));
   assert.ok(fromFullwidth(cards[0].content).includes("2m"));
 });
@@ -305,7 +306,9 @@ test("thread page builds bordered bubbles above each other", () => {
   assert.equal(bubbles[0].x, 8);
   assert.ok(bubbles[2].x > bubbles[0].x);
 
-  const header = fromFullwidth(page.texts[0].content);
+  const header = fromFullwidth(
+    page.texts.find((text) => text.name === "page-header").content,
+  );
   assert.ok(header.includes("Alice"));
   assert.ok(header.includes("WA"));
 });
@@ -402,6 +405,14 @@ test("inbox has no title bar and starts cards at the top", () => {
   );
   assert.ok(card.y <= 6, `cards start at the top, got y=${card.y}`);
   assert.ok(card.y + card.height <= 260, "cards stay above the footer");
+
+  const overlay = page.texts[0];
+  assert.equal(overlay.capture, true, "the capture container is painted first");
+  assert.equal(overlay.brightness, 0, "the capture container is invisible");
+  assert.ok(
+    overlay.content.split("\n").length * 27 > GLASSES_HEIGHT,
+    "the capture container overflows so the firmware emits scroll events",
+  );
 
   const footer = page.texts.find((text) => text.name === "page-footer");
   assert.ok(!fromFullwidth(footer.content).match(/\d{2}:\d{2}/), "no clock in the inbox");
