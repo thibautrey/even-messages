@@ -24,7 +24,7 @@ import {
   type EvenAppBridge,
 } from "@evenrealities/even_hub_sdk";
 import {
-  auditPage,
+  auditPage, INBOX_LIST_ID,
   pageContentSignature,
   pageStructureSignature,
   type PageSpec,
@@ -43,6 +43,7 @@ export interface PageImageRequest {
 
 export interface PageSenderDeps {
   bridge: EvenAppBridge;
+  onPageRebuilt?: (page: PageSpec) => void;
   loadImage: (request: PageImageRequest) => Promise<Uint8Array | null>;
   log?: (message: string, detail?: unknown) => void;
 }
@@ -51,6 +52,7 @@ export interface PageSenderDeps {
 export class PageSender {
   private structure = "";
   private content = "";
+  private lastTexts: TextBoxSpec[] = [];
   private sentImages = new Map<number, string>();
   private imageDisabled = false;
 
@@ -77,6 +79,7 @@ export class PageSender {
   /** Filter a spec down to what the device currently supports. */
   private prepare(page: PageSpec): PageSpec {
     if (!this.imageDisabled) return page;
+    if (page.inboxRail) return { ...page, images: [] };
     const stripped: PageSpec = { ...page, images: [], menu: page.menu };
     // Re-center cards that were offset by an avatar column.
     const minX = Math.min(...stripped.texts.map((t) => t.x));
@@ -103,19 +106,26 @@ export class PageSender {
     }
 
     try {
-      if (needsRebuild) {
+      if (!needsRebuild && await this.upgrade(prepared)) {
+        if (prepared.avatarCursor || prepared.fixedGrid) await this.pushImages(prepared);
+        this.content = content;
+        this.lastTexts = prepared.texts;
+        return "upgraded";
+      }
+      // A refused text upgrade must not leave a stale marker cached as sent.
+      this.structure = "";
+      {
         const ok = await this.rebuild(prepared);
         if (!ok) return "failed";
         this.structure = structure;
         this.content = content;
+        this.lastTexts = prepared.texts;
         this.sentImages.clear();
+        this.deps.onPageRebuilt?.(prepared);
         await this.pushImages(prepared);
         return "rebuilt";
       }
 
-      await this.upgrade(prepared);
-      this.content = content;
-      return "upgraded";
     } catch (e) {
       this.deps.log?.("[PageSender] send failed", e);
       this.structure = "";
@@ -127,7 +137,7 @@ export class PageSender {
     const { bridge } = this.deps;
     const result = await bridge.rebuildPageContainer(
       new RebuildPageContainer({
-        containerTotalNum: page.texts.length + page.images.length,
+        containerTotalNum: page.texts.length + page.images.length + Number(!!page.inboxList),
         textObject: page.texts.map((text) => this.toTextContainer(text)),
         imageObject: page.images.map(
           (image) =>
@@ -140,7 +150,12 @@ export class PageSender {
               height: image.height,
             }),
         ),
-        listObject: [],
+        listObject: page.inboxList ? [buildReplyList(
+          { id: INBOX_LIST_ID, name: "inboxList" }, page.inboxList.map(item => item.label),
+          page.avatarCursor ? {x:0,y:0,w:568,h:284} : page.inboxRail ? { x: 2, y: 4, w: 56, h: 248 } : { x: 4, y: 2, w: 568, h: 284 },
+          !page.avatarCursor,
+          page.avatarCursor,
+        )] : [],
         ...(page.menu.length > 0
           ? {
               menuObject: new MenuContainerProperty({
@@ -179,20 +194,30 @@ export class PageSender {
     return container;
   }
 
-  private async upgrade(page: PageSpec): Promise<void> {
+  private async upgrade(page: PageSpec): Promise<boolean> {
     const { bridge } = this.deps;
     for (const text of page.texts) {
-      await bridge.textContainerUpgrade(
+      const previous = this.lastTexts.find(t => t.id === text.id);
+      if (previous?.content === text.content && previous.brightness === text.brightness) continue;
+      // Overwrite the previous text completely: sending a shorter string left
+      // the tail of the old message on screen (residues from another chat).
+      const padded = text.content.padEnd(
+        Math.max(text.content.length, previous?.content.length ?? 0),
+        " ",
+      );
+      const ok = await bridge.textContainerUpgrade(
         new TextContainerUpgrade({
           containerID: text.id,
           containerName: text.name,
           contentOffset: 0,
-          contentLength: text.content.length + 8,
-          content: text.content,
+          contentLength: padded.length + 8,
+          content: padded,
           textColor: Math.max(0, Math.min(4, text.brightness)),
         }),
       );
+      if (ok === false) return false;
     }
+    return true;
   }
 
   private async pushImages(page: PageSpec): Promise<void> {
@@ -247,6 +272,9 @@ export function buildReplyList(
   ids: { id: number; name: string },
   items: string[],
   geometry: { x: number; y: number; w: number; h: number },
+  visible = true,
+  /** Selection frame stays drawn even when the list itself is invisible. */
+  selectBorder = visible,
 ): ListContainerProperty {
   return new ListContainerProperty({
     containerID: ids.id,
@@ -255,15 +283,15 @@ export function buildReplyList(
     yPosition: geometry.y,
     width: geometry.w,
     height: geometry.h,
-    borderWidth: 1,
+    borderWidth: visible ? 1 : 0,
     borderColor: 9,
     borderRadius: 6,
-    paddingLength: 6,
+    paddingLength: visible ? 6 : 0,
     isEventCapture: 1,
     itemContainer: new ListItemContainerProperty({
       itemCount: items.length,
       itemWidth: 0,
-      isItemSelectBorderEn: 1,
+      isItemSelectBorderEn: selectBorder ? 1 : 0,
       itemName: items,
     }),
   });

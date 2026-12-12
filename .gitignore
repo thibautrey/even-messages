@@ -48,3 +48,6 @@ evenmessages.ehpk
 .mcp.json
 AGENTS.md
 CLAUDE.md
+
+# Widget server queue state
+data/

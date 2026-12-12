@@ -20,6 +20,7 @@ export interface AppConfig {
   speechApiBaseUrl?: string
   speechApiToken?: string
   speechApiModel?: string
+  widgetPairCode?: string
   lastOpened?: {
     accountId: string | null
     chatId: string | null
@@ -29,6 +30,12 @@ export interface AppConfig {
 }
 
 const CONFIG_KEY = 'even-messages-config'
+/**
+ * Storage key the Widget manifest reads through config.pair.source.localStorage.
+ * It lives outside CONFIG_KEY because the Even Realities App resolves it on its
+ * own, without running this WebView.
+ */
+export const WIDGET_PAIR_STORAGE_KEY = 'lensWidgetPair'
 
 // Bridge instance for storage
 let bridgeInstance: EvenAppBridge | null = null
@@ -335,6 +342,118 @@ export async function updateSpeechSettings(
   }
   await saveConfig(config)
   return resolveSpeechSettings(config)
+}
+
+// ── Widget (Dashboard card + notifications) ─────────────────────────────
+//
+// The Widget manifest reads the pair code straight out of Even App storage
+// (`config.pair.source.localStorage = lensWidgetPair`), so saving it here must
+// write that exact key and verify it, not just update the app config blob.
+
+export interface WidgetManifestInfo {
+  endpoint: string | null
+  notifyEndpoint: string | null
+  /** True when the package was built without WIDGET_BASE_URL. */
+  isPlaceholder: boolean
+}
+
+/** Read the pair code the Widget itself will use. */
+export async function getWidgetPairCode(): Promise<string> {
+  try {
+    const bridge = await getBridge()
+    if (bridge) {
+      const stored = await bridge.getLocalStorage(WIDGET_PAIR_STORAGE_KEY)
+      if (stored) return stored
+    }
+  } catch (e) {
+    console.warn('[Config] Failed to read widget pair code from Even SDK:', e)
+  }
+  try {
+    const fallback = localStorage.getItem(WIDGET_PAIR_STORAGE_KEY)
+    if (fallback) return fallback
+  } catch {
+    /* ignore */
+  }
+  return (await getConfig()).widgetPairCode || ''
+}
+
+/**
+ * Save the pair code for the Dashboard Widget.
+ * Throws when Even App storage refuses the write, so the settings page can tell
+ * the user instead of silently keeping a Widget that cannot fetch.
+ */
+export async function saveWidgetPairCode(code: string): Promise<void> {
+  const value = code.trim()
+  const config = await getConfig()
+  config.widgetPairCode = value
+  await saveConfig(config)
+
+  try {
+    const bridge = await getBridge()
+    if (bridge) {
+      const saved = await bridge.setLocalStorage(WIDGET_PAIR_STORAGE_KEY, value)
+      if (!saved) {
+        throw new Error('Even App storage refused the widget code')
+      }
+      return
+    }
+  } catch (e) {
+    console.warn('[Config] Failed to save widget pair code to Even SDK:', e)
+    throw e
+  }
+  localStorage.setItem(WIDGET_PAIR_STORAGE_KEY, value)
+}
+
+/**
+ * Read the endpoints the packaged Widget will call. The manifest ships inside
+ * the app bundle, so this always reflects the build actually installed.
+ */
+export async function getWidgetManifestInfo(): Promise<WidgetManifestInfo> {
+  try {
+    const url = new URL('widget/manifest.json', window.location.href)
+    const response = await fetch(url.toString(), { cache: 'no-store' })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const manifest = await response.json()
+    const endpoint: string | null = manifest?.data?.endpoint || null
+    return {
+      endpoint,
+      notifyEndpoint: manifest?.notify?.endpoint || null,
+      isPlaceholder: Boolean(endpoint && /\.invalid(\/|:|$)/.test(endpoint)),
+    }
+  } catch (e) {
+    console.warn('[Config] Widget manifest unavailable:', e)
+    return { endpoint: null, notifyEndpoint: null, isPlaceholder: false }
+  }
+}
+
+/**
+ * Ask the widget server for a summary with this pair code.
+ * The server answers cross-origin, so this also proves the phone can reach it.
+ */
+export async function probeWidgetServer(
+  endpoint: string,
+  pairCode: string,
+  timeoutMs = 8000,
+): Promise<{ headline: string; card: string; expanded: string }> {
+  const url = new URL(endpoint)
+  url.searchParams.set('pair', pairCode)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(url.toString(), {
+      signal: controller.signal,
+      cache: 'no-store',
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const body = await response.json()
+    return {
+      headline: String(body.headline || ''),
+      card: String(body.card || ''),
+      expanded: String(body.expanded || ''),
+    }
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**

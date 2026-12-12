@@ -43,9 +43,10 @@ import {
   getPlatformAvatarPng,
 } from "./platformImages";
 import {
-  auditPage,
+  auditPage, INBOX_LIST_ID, resolveAvatarInput,
   buildInboxPage,
   buildThreadPage,
+  buildThreadOnGrid,
   getPlatformTag,
   stripUnsupportedChars,
   type InboxModel,
@@ -53,6 +54,9 @@ import {
   type ThreadModel,
 } from "./inboxLayout";
 import { PageSender, type PageImageRequest } from "./pageRenderer";
+import { shouldIgnoreSelect } from "./inputGuards";
+import { QUICK_REPLIES, QUICK_REPLY_CANCEL } from "./quickReplies";
+import { withTimeout } from "../utils/withTimeout";
 import { describeChatPreview } from "../utils/chatPreview";
 import {
   buildBeeperAssetUrl,
@@ -292,6 +296,31 @@ const STARTUP_CANDIDATES: StartupCandidate[] = [
       }),
   },
   {
+    label: "minimal-text(1)",
+    build: () =>
+      new CreateStartUpPageContainer({
+        containerTotalNum: 1,
+        textObject: [
+          new TextContainerProperty({
+            containerID: 1,
+            containerName: "main-text",
+            xPosition: 0,
+            yPosition: 0,
+            width: 240,
+            height: 40,
+            borderWidth: 0,
+            borderColor: 0,
+            borderRadius: 0,
+            paddingLength: 0,
+            content: "Lens",
+            isEventCapture: 0,
+          }),
+        ],
+        imageObject: [],
+        listObject: [],
+      }),
+  },
+  {
     label: "two-layers-brightness(1,2)",
     build: () =>
       new CreateStartUpPageContainer({
@@ -329,6 +358,7 @@ async function submitStartupCandidate(
     }
     const result = await bridge.createStartUpPageContainer(container);
     if (!result) {
+      glassesLog("error", `Start-up page ${candidate.label} answered without a result`, JSON.stringify(result));
       return "threw";
     }
     const normalized = StartUpPageCreateResult.normalize(result);
@@ -409,6 +439,7 @@ let sawConnectedLink = false;
 const MAX_STARTUP_RESUMES = 3;
 let startupResumeCount = 0;
 
+
 async function createStartupPage(bridge: EvenAppBridge): Promise<StartupStep> {
   const link = await getGlassesLinkState(bridge);
   if (link === "connecting") {
@@ -481,6 +512,8 @@ async function createStartupPage(bridge: EvenAppBridge): Promise<StartupStep> {
       nextStartupPollDelayMs = STARTUP_UNKNOWN_POLL_MS;
       return "unknown-link";
     }
+    // Closing the page is not a safe reset here: shutDownPageContainer exits
+    // the plugin on this host, so a stale page must simply be rebuilt over.
     glassesLog(
       "error",
       `Every start-up layout was rejected; last accepted this session: ${
@@ -513,20 +546,7 @@ export async function probeStartupLayouts(bridge: EvenAppBridge): Promise<void> 
   }
 }
 
-// Quick reply presets (2 columns x 4 rows = 8 replies)
-const QUICK_REPLIES = [
-  "Voice",
-  "Got it",
-  "OK",
-  "Thanks!",
-  "See you",
-  "On way",
-  "Call me",
-  "Busy",
-  "Later",
-];
 
-const QUICK_REPLY_CANCEL = "Cancel";
 const VOICE_NOT_CONFIGURED_STATUS = "Speech not configured in Settings";
 const MESSAGE_LOADING_HINT_DELAY_MS = 3000;
 const VOICE_MIC_UNAVAILABLE_STATUS = "Mic unavailable";
@@ -542,6 +562,8 @@ const VOICE_TRANSCRIBING_REMOTE_STATUS = "Transcribing...";
 const VOICE_READY_STATUS = "Ready to send";
 const VOICE_NO_SPEECH_STATUS = "No speech detected";
 const VOICE_ENGINE_UNAVAILABLE_STATUS = "Speech engine unavailable";
+const VOICE_STORAGE_UNAVAILABLE_STATUS =
+  "Local model needs storage: use the remote engine";
 const VOICE_NOT_ENOUGH_MEMORY_STATUS = "Not enough memory";
 const VOICE_MODEL_DOWNLOAD_NEEDED_STATUS = "Model download needed";
 const VOICE_NO_AUDIO_STATUS = "No audio captured";
@@ -1263,6 +1285,10 @@ export function GlassesUI({
     screen: state.currentScreen,
   });
   const previousScreenRef = useRef<Screen>(state.currentScreen);
+  /** When the visible screen last changed, to drop clicks replayed by the host. */
+  const screenChangedAtRef = useRef<number>(0);
+  /** Last logged thread render, to trace why the glasses show it empty. */
+  const threadTraceRef = useRef<string>("");
   const glassesBridgeRef = useRef<EvenAppBridge | null>(null);
   const pageSenderRef = useRef<PageSender | null>(null);
   const flushGlassesDisplayRef = useRef<() => Promise<void>>(async () => {});
@@ -1279,6 +1305,12 @@ export function GlassesUI({
   const deviceStatusUnsubscribeRef = useRef<(() => void) | null>(null);
   const isRenderingGlassesRef = useRef<boolean>(false);
   const pendingGlassesRenderRef = useRef<boolean>(false);
+  const nativeInboxPage = useRef(0);
+  const avatarInputRef = useRef<PageSpec["inboxList"]>(undefined);
+  const displayedInboxList = useRef<PageSpec["inboxList"]>(undefined);
+  const lastInboxMoveAt = useRef<number | null>(null);
+  /** Retry a rejected page even when nothing else changes in the app state. */
+  const renderRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inboxWindowRef = useRef<{
     start: number;
     count: number;
@@ -1526,7 +1558,9 @@ export function GlassesUI({
               ? VOICE_MODEL_DOWNLOAD_NEEDED_STATUS
               : speechError?.code === "aborted"
                 ? VOICE_PREPARING_STATUS
-                : VOICE_ENGINE_UNAVAILABLE_STATUS;
+                : speechError?.code === "storage-unavailable"
+                  ? VOICE_STORAGE_UNAVAILABLE_STATUS
+                  : VOICE_ENGINE_UNAVAILABLE_STATUS;
         console.warn("[GlassesUI] Speech engine unavailable:", speechError?.code);
         setState((s) => ({
           ...s,
@@ -1778,6 +1812,12 @@ export function GlassesUI({
     const sender = getSelectedSender(stateRef.current);
     const quickReplyTitle = `Reply to ${sender}`;
     const replyItems = buildQuickReplyItems();
+    // The host can report the freshly focused row right after the overlay is
+    // built; that is not a press.
+    const openedAt = performance.now();
+    // A press sometimes arrives with no index and no name, so the last row the
+    // firmware highlighted is the only way to know what was chosen.
+    let replyCursor = 0;
     const quickReplyTitleContainer = new TextContainerProperty({
       containerID: NATIVE_REPLY_CONTAINER.QUICK_TITLE_ID,
       containerName: NATIVE_REPLY_CONTAINER.QUICK_TITLE_NAME,
@@ -1843,7 +1883,15 @@ export function GlassesUI({
           return;
         }
 
-        const selectedName = event.listEvent.currentSelectItemName;
+        if (performance.now() - openedAt < 500) {
+          return;
+        }
+        if (event.listEvent.currentSelectItemIndex != null) {
+          replyCursor = event.listEvent.currentSelectItemIndex;
+        }
+        const selectedName =
+          event.listEvent.currentSelectItemName ??
+          replyItems[event.listEvent.currentSelectItemIndex ?? replyCursor];
         if (!selectedName) {
           return;
         }
@@ -1858,6 +1906,9 @@ export function GlassesUI({
         }
 
         if (selectedName === "Voice") {
+          // Close the reply list first: two native overlays must not fight for
+          // the page and the event subscription.
+          void hideNativeOverlay();
           setState((s) => ({
             ...s,
             currentScreen: "voiceReply",
@@ -2536,7 +2587,6 @@ export function GlassesUI({
             const chat = s.chats[highlightedIndex];
             updates.currentScreen = "messages";
             updates.selectedChat = chat.id;
-            updates.isLoading = true;
             updates.selectedMessageIndex = 0;
             // messageScrollOffset will be set to max (bottom) in loadMessages
 
@@ -2756,6 +2806,12 @@ export function GlassesUI({
       }));
     }
 
+    if (!options?.silent) {
+      // Own the loading flag here: a select handler that set it in the same
+      // commit could land after the response and pin the screen on "syncing".
+      setState((s) => (s.isLoading && !s.messageLoadFailed ? s : { ...s, isLoading: true, messageLoadFailed: false }));
+    }
+
     if (state.demoMode) {
       const demoMessages = getDemoMessages();
       const initialScroll = Math.max(0, demoMessages.length - 1);
@@ -2792,7 +2848,12 @@ export function GlassesUI({
         throw new Error("Beeper is not configured");
       }
 
-      const result = await beeper.listMessages(chatId);
+      const loadStartedAt = performance.now();
+      const result = await withTimeout(beeper.listMessages(chatId), 12_000, `listMessages(${chatId})`);
+      glassesLog(
+        "debug",
+        `Messages loaded for ${chatId}: ${result.messages?.length ?? 0} in ${Math.round(performance.now() - loadStartedAt)} ms`,
+      );
       const messages = result.messages.reverse();
       const finalMessages = messages;
       const initialScroll = Math.max(0, finalMessages.length - 1);
@@ -2823,7 +2884,12 @@ export function GlassesUI({
           messageScrollOffset: nextScroll,
         };
       });
-    } catch {
+    } catch (error) {
+      glassesLog(
+        "error",
+        `Messages load failed for ${chatId}: ${error instanceof Error ? error.message : String(error)}`,
+        error instanceof Error ? error.stack : undefined,
+      );
       setState((s) => {
         const sameMessages = s.messages.length === 0;
         const sameLoading = options?.silent ? true : s.isLoading === false;
@@ -3082,6 +3148,9 @@ export function GlassesUI({
 
   const loadAvatarBytes = useCallback(
     async (request: PageImageRequest) => {
+      // Native-sized monochrome triangle. No network or image decoding on focus.
+      if (request.key === "blank") return Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAACwAAAAsCAYAAAAehFoBAAAAHklEQVR42u3BMQEAAADCoPVPbQZ/oAAAAAAAAADgMx5sAAG5RpesAAAAAElFTkSuQmCC"), c => c.charCodeAt(0));
+      if (request.key === "focus:arrow") return Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAACwAAAAsCAAAAAA77wXdAAAASklEQVR42u3UuQ3AMAwEQfXf9LiGhXCOdPGAAb9zXv6PhCUcuKIJXNGKJnBFE7iiFU3giibwy8qjbowmONq61aWMrnv0kd67H+UDbxUt4exeWz4AAAAASUVORK5CYII="), c => c.charCodeAt(0));
       let key = request.key;
       const isUrl = /^(https?:|data:|blob:)/i.test(key);
 
@@ -3134,6 +3203,7 @@ export function GlassesUI({
       if (itemID < 1 || itemID > accountIds.length) return;
       const accountId = accountIds[itemID - 1] ?? null;
       if (accountId === stateRef.current.selectedAccount) return;
+      nativeInboxPage.current = 0;
 
       setState((s) => ({
         ...s,
@@ -3151,6 +3221,10 @@ export function GlassesUI({
         pageSenderRef.current = new PageSender({
           bridge,
           loadImage: loadAvatarBytes,
+          onPageRebuilt: page => {
+            avatarInputRef.current = page.avatarCursor ? page.inboxList : undefined;
+            displayedInboxList.current = page.avatarCursor ? undefined : page.inboxList;
+          },
           log: (message, detail) => {
             if (detail === undefined) {
               console.warn(`[GlassesUI] ${message}`);
@@ -3191,9 +3265,8 @@ export function GlassesUI({
             loadFailed: snapshot.messageLoadFailed && snapshot.chats.length === 0,
             demoMode: snapshot.demoMode,
             menuAccounts: snapshot.accounts.map((account) => account.accountID),
-            withAvatars: pageSenderRef.current
-              ? pageSenderRef.current.imagesEnabled
-              : true,
+            withAvatars: pageSenderRef.current?.imagesEnabled ?? true,
+            textCapture: true,
           });
           inboxWindowRef.current = {
             start: result.windowStart,
@@ -3205,21 +3278,24 @@ export function GlassesUI({
 
         case "messages": {
           const chat = snapshot.chats.find((c) => c.id === snapshot.selectedChat);
+          {
+            const trace = `${snapshot.selectedChat}:${snapshot.messages.length}:${snapshot.isLoading}:${snapshot.messageLoadFailed}`;
+            if (threadTraceRef.current !== trace) {
+              threadTraceRef.current = trace;
+              glassesLog("debug", `Thread render chat=${snapshot.selectedChat ?? "none"} messages=${snapshot.messages.length} loading=${snapshot.isLoading} failed=${snapshot.messageLoadFailed}`);
+            }
+          }
           const threadMessages = toThreadModels(
             snapshot.messages,
             beeperConfig?.baseUrl,
           );
-          return buildThreadPage({
+          return buildThreadOnGrid({
             chatTitle: chat?.title || "Thread",
             platformTag: chat ? getPlatformTag(chat.accountID) : "",
             messages: threadMessages,
             selectedIndex: snapshot.messageScrollOffset,
-            loading: snapshot.isLoading,
-            setupRequired: snapshot.setupRequired || snapshot.messageLoadFailed,
-            pendingText: snapshot.voiceStatus,
-            withMedia: pageSenderRef.current
-              ? pageSenderRef.current.imagesEnabled
-              : true,
+            withAvatars: pageSenderRef.current?.imagesEnabled ?? true,
+            menuAccounts: snapshot.accounts.map((account) => account.accountID),
           });
         }
 
@@ -3277,9 +3353,12 @@ export function GlassesUI({
 
     try {
       if (!startupPageReadyRef.current && startupGaveUp) {
-        return;
+        // The host refused every start-up shape, yet a page from a previous
+        // session is usually still on the glasses: a rebuild is the only way to
+        // refresh it, so try one instead of freezing the display forever.
+        glassesLog("info", "Start-up unavailable; attempting a rebuild instead");
       }
-      if (!startupPageReadyRef.current && !startupInFlightRef.current) {
+      if (!startupPageReadyRef.current && !startupGaveUp && !startupInFlightRef.current) {
         let step: StartupStep = "deferred";
         startupInFlightRef.current = true;
         step = await createStartupPage(bridge).finally(() => {
@@ -3331,7 +3410,12 @@ export function GlassesUI({
         glassesLog("error", "Page layout rejected", audit.issues);
       }
 
+      const moveAt = stateRef.current.currentScreen === "chats" ? lastInboxMoveAt.current : null;
+      lastInboxMoveAt.current = null;
+      const sendAt = performance.now();
       const result = await sender.send(page);
+      if (result !== "failed") displayedInboxList.current = page.avatarCursor ? undefined : page.inboxList;
+      if (moveAt !== null) glassesLog("debug", `Inbox timing: wait ${Math.round(sendAt - moveAt)} ms, bridge ${Math.round(performance.now() - sendAt)} ms (${result})`);
       if (result === "failed") {
         renderFailureCountRef.current += 1;
         glassesLog(
@@ -3344,11 +3428,24 @@ export function GlassesUI({
           sender.disableImages();
           pendingGlassesRenderRef.current = true;
         }
+        // A rejected page used to be retried only on the next state change, so
+        // a quiet thread could stay empty forever. Retry on its own schedule.
+        if (!renderRetryTimeoutRef.current) {
+          const delayMs = Math.min(4000, 250 * 2 ** Math.min(4, renderFailureCountRef.current - 1));
+          renderRetryTimeoutRef.current = setTimeout(() => {
+            renderRetryTimeoutRef.current = null;
+            void flushGlassesDisplayRef.current();
+          }, delayMs);
+        }
       } else {
         if (renderFailureCountRef.current > 0) {
           glassesLog("info", `Glasses page recovered (${result})`);
         }
         renderFailureCountRef.current = 0;
+        if (renderRetryTimeoutRef.current) {
+          clearTimeout(renderRetryTimeoutRef.current);
+          renderRetryTimeoutRef.current = null;
+        }
         if (startupRetryTimeoutRef.current) {
           clearTimeout(startupRetryTimeoutRef.current);
           startupRetryTimeoutRef.current = null;
@@ -3440,6 +3537,8 @@ export function GlassesUI({
         screen: state.currentScreen,
       };
       previousScreenRef.current = state.currentScreen;
+      screenChangedAtRef.current = performance.now();
+      glassesLog("debug", `Screen -> ${state.currentScreen}`);
       setNavVersion((v) => v + 1);
       return;
     }
@@ -3465,12 +3564,70 @@ export function GlassesUI({
       if (nativeOverlayScreenRef.current) {
         return;
       }
+      if (stateRef.current.currentScreen === "chats") {
+        // Raw shape of every gesture: tells apart "no event" from "wrong index".
+        const payload = event.listEvent ?? event.textEvent ?? event.sysEvent;
+        const kind = event.listEvent ? "list" : event.textEvent ? "text" : event.sysEvent ? "sys" : event.menuItemClickEvent ? "menu" : "other";
+        glassesLog("debug", `Event ${kind} type=${payload?.eventType ?? "-"} container=${(payload as {containerID?: number})?.containerID ?? "-"} index=${(payload as {currentSelectItemIndex?: number})?.currentSelectItemIndex ?? "-"}`);
+      }
+      const rowEvent = event.listEvent;
+      if (stateRef.current.currentScreen === "chats" && avatarInputRef.current && rowEvent) {
+        const rows = avatarInputRef.current;
+        const id = resolveAvatarInput(rows, rowEvent);
+        const idx = id == null ? -1 : stateRef.current.chats.findIndex(c => c.id === id);
+        const type = rowEvent.eventType;
+        glassesLog("debug", `Inbox row ${type ?? "?"} id=${id ?? "none"} idx=${idx}`);
+        if (idx >= 0 && (type === 1 || type === 2)) {
+          const edge = type === 1 ? rows[0]?.chatId : rows[rows.length - 1]?.chatId;
+          if (id === edge) return; // repeated position report
+          if (idx !== navRef.current.highlightedIndex) {
+            navRef.current = { ...navRef.current, highlightedIndex: idx };
+            lastInboxMoveAt.current = performance.now();
+            setNavVersion(v => v + 1);
+          }
+          return;
+        }
+        if (idx >= 0) navRef.current = { ...navRef.current, highlightedIndex: idx };
+      }
+      if (stateRef.current.currentScreen === "chats" && displayedInboxList.current) {
+        const row = event.listEvent;
+        const type = (row ?? event.sysEvent ?? event.textEvent)?.eventType;
+        // Scrolling and focus are local to the firmware. Never redraw on a swipe.
+        if (type === 1 || type === 2) return;
+        if (type !== 3) {
+          if (!row || (type != null && type !== 0) ||
+              (row.containerID != null && row.containerID !== INBOX_LIST_ID)) return;
+          const items = displayedInboxList.current;
+          // Some hosts strip zero-width suffixes from the displayed arrows.
+          const item = (row.currentSelectItemIndex != null ? items[row.currentSelectItemIndex] : undefined)
+            ?? items.find(i => i.label === row.currentSelectItemName)
+            ?? (!row.currentSelectItemName ? items[0] : undefined);
+          if (!item) return;
+          if (item.page !== undefined) {
+            nativeInboxPage.current = item.page;
+            setNavVersion(v => v + 1);
+            return;
+          }
+          const idx = stateRef.current.chats.findIndex(c => c.id === item.chatId);
+          if (idx < 0) return;
+          navRef.current.highlightedIndex = idx;
+        }
+      }
       const action = mapGlassEvent(event);
+      if (stateRef.current.currentScreen === "chats") {
+        const input = event.listEvent ?? event.textEvent ?? event.sysEvent;
+        if (input) glassesLog("debug", `Inbox input ${input.eventType ?? "tap"}: ${action?.type === "HIGHLIGHT_MOVE" ? action.direction : action?.type ?? "ignored"}`);
+      }
       if (!action) {
+        return;
+      }
+      if (action.type === "SELECT_HIGHLIGHTED" && shouldIgnoreSelect(performance.now(), screenChangedAtRef.current)) {
+        glassesLog("debug", `Select ignored: ${Math.round(performance.now() - screenChangedAtRef.current)} ms after the screen change`);
         return;
       }
       const snapshot = stateRef.current;
       const nextNav = onGlassAction(action, navRef.current, snapshot);
+      if (snapshot.currentScreen === "chats" && nextNav.highlightedIndex !== navRef.current.highlightedIndex) lastInboxMoveAt.current = performance.now();
       navRef.current = {
         ...nextNav,
         screen: stateRef.current.currentScreen,
@@ -3535,6 +3692,7 @@ export function GlassesUI({
     unbindKeyboard = bindKeyboard((action) => {
       const snapshot = stateRef.current;
       const nextNav = onGlassAction(action, navRef.current, snapshot);
+      if (snapshot.currentScreen === "chats" && nextNav.highlightedIndex !== navRef.current.highlightedIndex) lastInboxMoveAt.current = performance.now();
       navRef.current = {
         ...nextNav,
         screen: stateRef.current.currentScreen,

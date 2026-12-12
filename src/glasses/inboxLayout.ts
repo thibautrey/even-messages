@@ -51,6 +51,8 @@ export const INBOX_AVATAR_GAP = 8;
  * (Fullwidth CJK cells are 21px wide and made every line look huge.)
  */
 export const INBOX_COLUMNS = 52;
+/** Columns our own messages are pushed right by, so a thread reads left/right. */
+export const THREAD_INDENT = 10;
 export const INBOX_AVATAR_COLUMNS = 46;
 /** Full-width page columns (header/footer span 576px). */
 export const PAGE_COLUMNS = 52;
@@ -127,7 +129,14 @@ export interface MenuItemSpec {
   accountId?: string | null;
 }
 
+export interface InboxListItem { label: string; chatId?: string; page?: number }
+export const INBOX_LIST_ID = 7;
 export interface PageSpec {
+  inboxList?: InboxListItem[];
+  inboxRail?: boolean;
+  /** One page skeleton for every screen: only text and bitmaps change. */
+  fixedGrid?: boolean;
+  avatarCursor?: boolean;
   texts: TextBoxSpec[];
   images: ImageBoxSpec[];
   menu: MenuItemSpec[];
@@ -479,6 +488,13 @@ export interface InboxPageOptions {
   filterTag?: string;
   now?: number;
   withAvatars?: boolean;
+  /** Combine text rows into one display update per gesture. */
+  compact?: boolean;
+  nativePage?: number;
+  richNative?: boolean;
+  avatarCursor?: boolean;
+  /** Full-screen blank text container that reports every swipe as textEvent. */
+  textCapture?: boolean;
   windowStart?: number;
   loading?: boolean;
   setupRequired?: boolean;
@@ -563,6 +579,59 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
           ? { title: "Inbox empty", detail: "No conversations yet" }
           : null;
 
+  if (options.richNative && options.nativePage !== undefined && !statusState) {
+    // Native list items cannot contain images. Keep four rich cards fixed on
+    // each page and let the firmware focus their matching arrow shortcuts.
+    const last = Math.ceil(options.chats.length / INBOX_CARD_COUNT) - 1;
+    const current = Math.max(0, Math.min(last, options.nativePage));
+    const start = current * INBOX_CARD_COUNT;
+    const batch = options.chats.slice(start, start + INBOX_CARD_COUNT);
+    const cards = buildInboxPage({...options, nativePage: undefined, compact: false,
+      chats: batch, highlightedIndex: -1});
+    const railWidth = 58;
+    const texts = cards.page.texts.filter(t => !t.capture).map((t, i) => {
+      if (i === batch.length) return {...t, content: `Page ${current + 1}/${last + 1}   Click:open   2x:exit`};
+      const chat = batch[i];
+      const cols = withAvatars ? 39 : 44;
+      const age = formatRelativeTime(chat.lastActivity, now);
+      const badge = chat.unreadCount ? `${chat.unreadCount} new` : '';
+      const name = stripUnsupportedChars(chat.title || 'Unknown');
+      return {...t, x: t.x + railWidth, width: t.width - railWidth, brightness: 4,
+        content: joinRow(name, getPlatformTag(chat.accountId), cols) + "\n" +
+          joinRow(buildEmptyPreview(chat), [age,badge].filter(Boolean).join('  '), cols)};
+    });
+    const inboxList: InboxListItem[] = batch.map((chat,i)=>({label:"▶" + "\u200b".repeat(i+1),chatId:chat.id}));
+    if (current < last) inboxList.push({label:'>',page:current+1});
+    if (current > 0) inboxList.push({label:'<',page:current-1});
+    const menu = buildInboxMenu(options);
+    return { page:{...cards.page, texts, images:cards.page.images.map(img=>({...img,x:img.x+railWidth})),
+      inboxRail:true, inboxList, menu}, windowStart:start, visibleCount:batch.length,
+      hasMoreAbove:current>0, hasMoreBelow:current<last, menuAccountIds:menu.map(item=>item.accountId??null) };
+  }
+  if (options.nativePage !== undefined && !statusState) {
+    // Leave room for paging actions in the firmware list (max 20 items).
+    const perPage = 18;
+    const last = Math.ceil(options.chats.length / perPage) - 1;
+    const current = Math.max(0, Math.min(last, options.nativePage));
+    const start = current * perPage;
+    const rows = options.chats.slice(start, start + perPage);
+    const inboxList: InboxListItem[] = rows.map((chat, i) => {
+      const prefix = `${start + i + 1}. ${getPlatformTag(chat.accountId)} ${chat.unreadCount ? `(${chat.unreadCount}) ` : ""}`;
+      let label = prefix;
+      for (const ch of stripUnsupportedChars(chat.title || "Unknown").replace(/\s+/g, " ")) {
+        if (new TextEncoder().encode(label + ch).length > 60) break;
+        label += ch;
+      }
+      return { label, chatId: chat.id };
+    });
+    if (current < last) inboxList.push({ label: "More conversations >", page: current + 1 });
+    if (current > 0) inboxList.push({ label: "< Previous conversations", page: current - 1 });
+    const menu = buildInboxMenu(options);
+    return { page: { texts: [], images: [], inboxList, menu, upgradeableIds: [] },
+      windowStart: start, visibleCount: rows.length, hasMoreAbove: current > 0, hasMoreBelow: current < last,
+      menuAccountIds: menu.map(item => item.accountId ?? null) };
+  }
+
   let windowStart = 0;
   let visibleCount = 0;
   let hasMoreAbove = false;
@@ -593,21 +662,23 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
     hasMoreBelow =
       visibleWindow.start + visibleWindow.visibleCount < options.chats.length;
 
-    for (let i = 0; i < visibleWindow.visibleCount; i += 1) {
+    for (let i = 0; i < INBOX_CARD_COUNT; i += 1) {
       const globalIndex = visibleWindow.start + i;
+      // Padding rows keep the skeleton identical to every other screen: the
+      // host only accepts a page whose container set it already holds.
       const chat = options.chats[globalIndex];
-      const selected = globalIndex === options.highlightedIndex;
+      const selected = Boolean(chat) && globalIndex === options.highlightedIndex;
       const rowY = INBOX_CARD_Y + i * (INBOX_CARD_H + INBOX_CARD_GAP);
-      const marker = selected ? "\u25B6" : " ";
-      const tag = getPlatformTag(chat.accountId);
-      const time = formatRelativeTime(chat.lastActivity, now);
-      const badge = chat.unreadCount > 0 ? `${chat.unreadCount} new` : "";
-      const preview = buildEmptyPreview(chat);
+      const marker = selected && !(options.avatarCursor && withAvatars) ? "\u25B6" : " ";
+      const tag = chat ? getPlatformTag(chat.accountId) : "";
+      const time = chat ? formatRelativeTime(chat.lastActivity, now) : "";
+      const badge = chat && chat.unreadCount > 0 ? `${chat.unreadCount} new` : "";
+      const preview = chat ? buildEmptyPreview(chat) : "";
       const nameBudget = Math.max(
         4,
         columns - tag.length - 2 - (badge ? 3 : 0),
       );
-      const name = truncateName(chat.title || "Unknown", nameBudget);
+      const name = chat ? truncateName(chat.title || "Unknown", nameBudget) : "";
 
       const line1 = joinRow(`${marker} ${name}`, `${tag}`.trim(), columns);
       const line2 = joinRow(`${preview}`, `${time}${badge ? `  ${badge}` : ""}`, columns);
@@ -624,12 +695,16 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
           ? INBOX_CARD_W - INBOX_AVATAR_SIZE - INBOX_AVATAR_GAP
           : INBOX_CARD_W,
         height: INBOX_CARD_H,
-        content: `${line1}\n${line2}`,
+        // A space, never an empty string: the host keeps the previous text on
+        // an empty upgrade, which leaked rows from the last conversation.
+        content: chat ? `${line1}\n${line2}` : " ",
         borderWidth: 1,
-        borderColor: 9,
+        // Colour 0 keeps the container geometry (and the host contract) while
+        // drawing no visible frame.
+        borderColor: 0,
         borderRadius: 6,
         padding: 2,
-        brightness: selected ? 4 : 2,
+        brightness: chat ? (selected ? 4 : 2) : 0,
         capture: false,
       });
 
@@ -642,8 +717,8 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
           y: rowY + Math.round((INBOX_CARD_H - INBOX_AVATAR_SIZE) / 2),
           width: INBOX_AVATAR_SIZE,
           height: INBOX_AVATAR_SIZE,
-          imageKey: chat.avatarUrl || chat.accountId || "other",
-          fallbackKey: chat.accountId || "other",
+          imageKey: chat ? (selected && options.avatarCursor ? "focus:arrow" : chat.avatarUrl || chat.accountId || "other") : "blank",
+          fallbackKey: chat ? chat.accountId || "other" : "blank",
         });
       }
     }
@@ -669,8 +744,25 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
     capture: false,
   });
 
+  if (options.compact && !withAvatars && visibleCount) {
+    // Keep capture separate: replacing its content resets the native scroll.
+    // Four two-line rows plus the footer fit in the full-height text box.
+    const body: TextBoxSpec = {
+      ...texts[0], y: 0, height: GLASSES_HEIGHT, borderWidth: 0, padding: 0,
+      brightness: 4, content: texts.map(text => text.content).join("\n"),
+    };
+    texts.splice(0, texts.length, body);
+  }
+
   // The capture container goes first so the cards are drawn on top of it.
-  texts.unshift(overlaySpec());
+  const avatarCursor = !!options.avatarCursor && visibleCount > 0;
+  if (options.textCapture && visibleCount > 0) {
+    // A single blank line: the firmware still reports every swipe as a
+    // textEvent, but has nothing to scroll, so no animation swallows gestures.
+    texts.unshift({ ...overlaySpec(), content: " " });
+  } else if (!avatarCursor) {
+    texts.unshift(overlaySpec());
+  }
 
   const upgradeableIds = visibleCount > 0
     ? Array.from({ length: visibleCount }, (_, i) => inboxCardContainerId(i))
@@ -683,7 +775,9 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
       texts,
       images,
       menu,
-      upgradeableIds,
+      fixedGrid: true,
+      ...(avatarCursor ? {avatarCursor:true, inboxList:avatarInputRows(options.chats, options.highlightedIndex)} : {}),
+      upgradeableIds: options.compact && !withAvatars && visibleCount ? [inboxCardContainerId(0)] : upgradeableIds,
     },
     windowStart,
     visibleCount,
@@ -691,6 +785,165 @@ export function buildInboxPage(options: InboxPageOptions): InboxPageResult {
     hasMoreBelow,
     menuAccountIds: menu.map((item) => item.accountId ?? null),
   };
+}
+
+/**
+ * Invisible scroll targets for the avatar-cursor inbox.
+ *
+ * The rows come from a fixed block of 18 chats, so a chat keeps the same index
+ * while the four visible cards slide inside the block. Labels repeat a
+ * zero-width joiner: the host matches rows by name, so they must be unique.
+ */
+function avatarInputRows(chats: InboxModel[], index: number): InboxListItem[] {
+  const start = Math.floor(Math.max(0, Math.min(chats.length - 1, index)) / 18) * 18;
+  return chats.slice(start, start + 18).map((chat, i) => ({
+    chatId: chat.id,
+    label: "\u200b".repeat(i + 1),
+  }));
+}
+
+export function resolveAvatarInput(
+  items: InboxListItem[],
+  event: { currentSelectItemIndex?: number; currentSelectItemName?: string },
+) {
+  return items[event.currentSelectItemIndex ?? -1]?.chatId
+    ?? items.find(i => i.label === event.currentSelectItemName)?.chatId;
+}
+
+/**
+ * Thread screen on the inbox skeleton.
+ *
+ * The host refuses a rebuild whose container set differs from the page it
+ * already holds (createStartUpPageContainer is one-shot per session), so a
+ * chat can only be drawn if it reuses the exact card/avatar/footer grid.
+ * Four cards become four message rows; the footer carries the chat title.
+ */
+/**
+ * Wrap one message over the two lines a card can show.
+ *
+ * The first line keeps the marker and the sender so the thread still reads like
+ * a conversation; the tail of the text continues on the second line instead of
+ * being cut. The relative age moves to the end of the first line when it fits.
+ */
+export function wrapMessage(
+  text: string,
+  indent: string,
+  columns: number,
+  maxLines: number,
+  suffix = "",
+): string {
+  const limit = Math.max(8, columns);
+  const words = String(text).split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (candidate.length <= limit) {
+      line = candidate;
+      continue;
+    }
+    if (line) lines.push(line);
+    line = word;
+  }
+  if (line) lines.push(line);
+
+  const truncated = lines.length > maxLines;
+  const kept = lines.slice(0, maxLines);
+  // The age only shares the line when the whole message fits on one.
+  if (suffix && kept.length === 1 && kept[0].length + suffix.length + 1 <= limit) {
+    kept[0] = joinRow(kept[0], suffix, limit);
+  }
+  if (truncated && kept.length) {
+    const last = kept[kept.length - 1];
+    kept[kept.length - 1] = `${last.slice(0, Math.max(1, limit - 1))}~`;
+  }
+  return kept.map((entry) => `${indent}${entry}`).join("\n");
+}
+
+export function buildThreadOnGrid(options: {
+  chatTitle: string;
+  platformTag?: string;
+  messages: ThreadModel[];
+  selectedIndex?: number;
+  withAvatars?: boolean;
+  menuAccounts?: string[];
+  now?: number;
+}): PageSpec {
+  const withAvatars = options.withAvatars !== false;
+  const now = options.now ?? Date.now();
+  const columns = withAvatars ? INBOX_AVATAR_COLUMNS : INBOX_COLUMNS;
+  const messages = options.messages;
+  const selected = Math.max(0, Math.min(messages.length - 1, options.selectedIndex ?? messages.length - 1));
+  const start = Math.max(0, Math.min(selected, Math.max(0, messages.length - INBOX_CARD_COUNT)));
+  const shown = messages.slice(start, start + INBOX_CARD_COUNT);
+
+  const texts: TextBoxSpec[] = [{ ...overlaySpec(), content: " " }];
+  for (let i = 0; i < INBOX_CARD_COUNT; i += 1) {
+    const rowY = INBOX_CARD_Y + i * (INBOX_CARD_H + INBOX_CARD_GAP);
+    const message = shown[i];
+    const isSelected = Boolean(message) && start + i === selected;
+    const marker = isSelected ? "\u25B6" : " ";
+    // Containers cannot move (the host only accepts the page it already
+    // holds), so our own messages are indented instead.
+    const indent = message?.isSender ? " ".repeat(THREAD_INDENT) : "";
+    const who = message ? (message.isSender ? "You" : truncateName(message.senderName || "Unknown", 18)) : "";
+    const when = message ? formatRelativeTime(message.timestamp, now) : "";
+    const body = message ? stripUnsupportedChars(message.text || (message.hasImage ? "[Photo]" : "")) : "";
+    texts.push({
+      kind: "text",
+      id: inboxCardContainerId(i),
+      name: inboxCardContainerName(i),
+      x: withAvatars ? INBOX_AVATAR_X + INBOX_AVATAR_SIZE + INBOX_AVATAR_GAP : INBOX_CARD_X,
+      y: rowY,
+      width: withAvatars ? INBOX_CARD_W - INBOX_AVATAR_SIZE - INBOX_AVATAR_GAP : INBOX_CARD_W,
+      height: INBOX_CARD_H,
+      content: message
+        ? wrapMessage(`${indent}${marker} ${who}: ${body}`, indent, columns - indent.length, 2, when)
+        : " ",
+      borderWidth: 1,
+      borderColor: 0,
+      borderRadius: 6,
+      padding: 2,
+      brightness: message ? (isSelected ? 4 : 2) : 0,
+      capture: false,
+    });
+  }
+
+  const position = messages.length ? `${selected + 1}/${messages.length}` : "empty";
+  texts.push({
+    kind: "text",
+    id: PAGE_CONTAINER.FOOTER_ID,
+    name: PAGE_CONTAINER.FOOTER_NAME,
+    x: 0,
+    y: FOOTER_Y,
+    width: GLASSES_WIDTH,
+    height: FOOTER_H,
+    content: clip(`${options.platformTag || ""} ${options.chatTitle}`.trim() + `   ${position}   Click:reply`, PAGE_COLUMNS),
+    borderWidth: 0,
+    borderColor: 0,
+    borderRadius: 0,
+    padding: 0,
+    brightness: 2,
+    capture: false,
+  });
+
+  const images: ImageBoxSpec[] = withAvatars
+    ? Array.from({ length: INBOX_CARD_COUNT }, (_, i) => ({
+        kind: "image" as const,
+        id: inboxAvatarContainerId(i),
+        name: inboxAvatarContainerName(i),
+        x: INBOX_AVATAR_X,
+        y: INBOX_CARD_Y + i * (INBOX_CARD_H + INBOX_CARD_GAP) + Math.round((INBOX_CARD_H - INBOX_AVATAR_SIZE) / 2),
+        width: INBOX_AVATAR_SIZE,
+        height: INBOX_AVATAR_SIZE,
+        // Blank slot: erases the inbox avatar that used to sit there.
+        imageKey: "blank",
+        fallbackKey: "blank",
+      }))
+    : [];
+
+  const menu = buildInboxMenu({ chats: [], highlightedIndex: 0, menuAccounts: options.menuAccounts });
+  return { texts, images, menu, fixedGrid: true, upgradeableIds: [] };
 }
 
 function buildInboxMenu(options: InboxPageOptions): MenuItemSpec[] {
@@ -1114,8 +1367,8 @@ export interface PageAudit {
 /** Sanity-check a spec against the documented G2 container limits. */
 export function auditPage(page: PageSpec): PageAudit {
   const issues: string[] = [];
-  const total = page.texts.length + page.images.length;
-  const capture = page.texts.filter((t) => t.capture).length;
+  const total = page.texts.length + page.images.length + Number(!!page.inboxList);
+  const capture = page.texts.filter((t) => t.capture).length + Number(!!page.inboxList);
 
   if (total > MAX_PAGE_CONTAINERS) {
     issues.push(`too many containers: ${total}`);
@@ -1163,14 +1416,16 @@ export function auditPage(page: PageSpec): PageAudit {
 export function pageStructureSignature(page: PageSpec): string {
   return JSON.stringify({
     t: page.texts.map((t) => [t.id, t.x, t.y, t.width, t.height, t.borderWidth, t.borderRadius, t.padding]),
-    i: page.images.map((i) => [i.id, i.name, i.x, i.y, i.width, i.height, i.imageKey]),
+    i: page.images.map((i) => [i.id, i.name, i.x, i.y, i.width, i.height, page.fixedGrid || page.avatarCursor ? null : i.imageKey]),
     m: page.menu,
+    list: page.inboxList,
   });
 }
 
 /** Content signature: changes when a text upgrade is enough. */
 export function pageContentSignature(page: PageSpec): string {
   return JSON.stringify(
-    page.texts.map((t) => [t.id, t.content, t.brightness, t.borderColor]),
+    [page.texts.map((t) => [t.id, t.content, t.brightness, t.borderColor]),
+     page.avatarCursor || page.fixedGrid ? page.images.map(i => i.imageKey) : null],
   );
 }

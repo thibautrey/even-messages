@@ -25,7 +25,24 @@
 - **⚡ Quick Replies** — Tap any bubble to reply to that message
 - **🔔 Unread Badges** — Per-chat counts plus the relative age of the last message
 - **🔄 Real-time Sync** — Messages update automatically via Beeper Desktop API
+- **🗂️ Dashboard Widget** — Unread summary on the glasses Dashboard, Card and Expanded views
+- **🔕 Choose What Interrupts You** — Optional per-message notifications, muted chats stay quiet
 - **💻 Dev Mode** — Full web interface for development and testing
+
+---
+
+## 📸 Screenshots
+
+<p align="center">
+  <img src="./docs/screenshots/inbox.png" alt="Inbox on the glasses" width="46%">
+  <img src="./docs/screenshots/thread.png" alt="Conversation on the glasses" width="46%">
+</p>
+<p align="center">
+  <img src="./docs/screenshots/reply.png" alt="Quick replies on the glasses" width="46%">
+</p>
+
+Generated from the dev harness with mock conversations and CC0 portraits
+(`/?lens-preview=inbox|thread|reply`).
 
 ---
 
@@ -178,9 +195,16 @@ even-messages/
 │   │   └── DevModeUI.tsx    # Web interface for dev
 │   └── services/
 │       └── beeperClient.ts   # Beeper API integration
+├── public/widget/            # Dashboard widget: manifest, layout, icon
+├── server/                   # Widget + notification backend (no deps)
+├── scripts/                  # Manifest generation, widget validation
 ├── dist/                     # Production build
 └── package.json
 ```
+
+The Dashboard widget and its notifications are served by `server/`, a small
+Node process that runs next to Beeper Desktop. See
+[docs/WIDGETS_SETUP.md](docs/WIDGETS_SETUP.md).
 
 ### Key Technologies
 
@@ -204,7 +228,10 @@ npm run build      # Production build
 npm run preview    # Preview production build
 npm run pack       # Build and package messages.ehpk
 npm run type-check # TypeScript only
-npm test           # Node test runner (layout + setup checks)
+npm test           # Node test runner (layout, widget, notification checks)
+npm run widget     # Start the widget/notification server next to Beeper
+npm run widget:check    # Validate the widget manifest and layout
+npm run widget:manifest # Rewrite the manifest for WIDGET_BASE_URL
 ```
 
 `/?lens-preview=inbox` (or `thread`, `reply`) renders the glasses pages on a
@@ -213,9 +240,9 @@ headset.
 
 Packaging uses CLI `0.2.0` and explicitly selects our pinned SDK `0.0.16`
 with `--sdk-ver`, so a newer npm SDK cannot silently change the required
-Even App version. The minimum Even App version is `2.2.10`, matching this
-SDK's published `minAppVersion`. Update the SDK pin, packaging argument, and
-manifest floor together when upgrading the SDK.
+Even App version. The minimum Even App version is `2.5.0`, the first release
+that supports Dashboard widgets and widget notifications. Update the SDK pin,
+packaging argument, and manifest floor together when upgrading the SDK.
 
 ### Testing on Glasses
 

@@ -1365,3 +1365,41 @@ body {
   color: var(--color-tc-red);
   margin: 0 0 1rem;
 }
+
+/* Widget settings pane: live preview of what the glasses will render */
+.widgetPreview {
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--color-bc-4th);
+  border-radius: 0.85rem;
+  background: var(--color-bc-2nd);
+  color: var(--color-tc-1st);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.widgetActions {
+  display: flex;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.widgetActions button {
+  width: auto;
+  flex: 0 1 auto;
+}
+
+.widgetSteps {
+  border-top: 1px solid var(--color-bc-4th);
+  padding-top: 1rem;
+}
+
+.widgetSteps code {
+  font-size: 0.75rem;
+  background: var(--color-bc-2nd);
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.35rem;
+}

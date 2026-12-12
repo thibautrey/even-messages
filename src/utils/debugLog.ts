@@ -53,6 +53,7 @@ export function pushDebugLog(
     message,
     details: formatDetails(details),
   }
+  shipToDevServer(entry)
   const bucket = entries[scope]
   bucket.push(entry)
   if (bucket.length > MAX_ENTRIES_PER_SCOPE) {
@@ -75,6 +76,41 @@ export function glassesLog(
   details?: unknown,
 ): DebugEntry {
   return pushDebugLog('glasses', level, message, details)
+}
+
+/**
+ * Dev only: mirror the entry to the Vite dev server so logs from the glasses
+ * WebView (on the phone) can be read on the machine running the build.
+ */
+function shipToDevServer(entry: DebugEntry): void {
+  if (typeof window === 'undefined') return
+  // import.meta.env.DEV is true only for the Vite dev server: a packaged build
+  // never phones home.
+  if (!import.meta.env.DEV) return
+  let url: string
+  try {
+    url = new URL('/__debug/log', window.location.href).toString()
+  } catch {
+    return
+  }
+  const body = JSON.stringify(entry)
+  try {
+    if (navigator.sendBeacon?.(url, new Blob([body], { type: 'application/json' }))) {
+      return
+    }
+  } catch {
+    // Fall back to fetch below.
+  }
+  try {
+    void fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: true,
+    }).catch(() => {})
+  } catch {
+    // Logging must never break the app.
+  }
 }
 
 export function getDebugLogs(scope: DebugScope): DebugEntry[] {

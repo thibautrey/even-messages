@@ -14,8 +14,12 @@ import {
   getApiConfig,
   getLocalSpeechTranscriber,
   getModelCacheStatus,
+  getWidgetManifestInfo,
+  getWidgetPairCode,
   listSpeechProviderModels,
+  probeWidgetServer,
   runBundledSpeechDiagnostics,
+  saveWidgetPairCode,
   SPEECH_MODEL,
   type ModelCacheStatus,
   type SpeechDiagnosticReport,
@@ -24,6 +28,7 @@ import {
   type SpeechLanguage,
   type SpeechProviderModel,
   type SpeechSettings,
+  type WidgetManifestInfo,
 } from "../services";
 import { PlatformIcon, normalizePlatform, PLATFORM_COLORS } from "./PlatformIcon";
 import { describeChatPreview } from "../utils/chatPreview";
@@ -1039,7 +1044,7 @@ function SettingsForm({
   );
 }
 
-type SettingsTab = "beeper" | "speech";
+type SettingsTab = "beeper" | "speech" | "widget";
 
 function BeeperSettingsPane({
   onSave,
@@ -1708,6 +1713,205 @@ function SpeechSettingsPane({
   );
 }
 
+// Widget settings: the Dashboard summary and its notifications.
+//
+// The Widget runs without this WebView: the Even Realities App calls the
+// endpoints baked into public/widget/manifest.json. This pane therefore only
+// writes the pair code the manifest reads from Even App storage, and offers a
+// live probe so the user knows the phone can reach the widget server.
+function WidgetSettingsPane() {
+  const [pairCode, setPairCode] = useState("");
+  const [manifest, setManifest] = useState<WidgetManifestInfo | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isTesting, setIsTesting] = useState(false);
+  const [message, setMessage] = useState<{
+    kind: "ok" | "error" | "info";
+    text: string;
+  } | null>(null);
+  const [preview, setPreview] = useState<{
+    headline: string;
+    card: string;
+    expanded: string;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [code, info] = await Promise.all([
+        getWidgetPairCode(),
+        getWidgetManifestInfo(),
+      ]);
+      if (cancelled) return;
+      setPairCode(code);
+      setManifest(info);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleSave = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const code = pairCode.trim();
+    if (!code) {
+      setMessage({ kind: "error", text: "Enter the widget code first." });
+      return;
+    }
+    setIsSaving(true);
+    setMessage(null);
+    try {
+      await saveWidgetPairCode(code);
+      setMessage({
+        kind: "ok",
+        text: "Widget code saved. Open the Dashboard widget again to refresh it.",
+      });
+    } catch (error) {
+      setMessage({
+        kind: "error",
+        text:
+          error instanceof Error
+            ? error.message
+            : "Could not save the widget code.",
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleTest = async () => {
+    if (!manifest?.endpoint) return;
+    setIsTesting(true);
+    setMessage(null);
+    setPreview(null);
+    try {
+      const result = await probeWidgetServer(
+        manifest.endpoint,
+        pairCode.trim(),
+      );
+      setPreview(result);
+      const refused = /refused|not paired/i.test(result.headline);
+      setMessage(
+        refused
+          ? {
+              kind: "error",
+              text: "The widget server reached Beeper but refused this code. Use the exact WIDGET_PAIR_CODE value.",
+            }
+          : {
+              kind: "ok",
+              text: "Widget server reachable. This is what the glasses will show.",
+            },
+      );
+    } catch (error) {
+      setMessage({
+        kind: "error",
+        text: `Could not reach the widget server: ${
+          error instanceof Error ? error.message : "network error"
+        }`,
+      });
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={handleSave} className={styles.modalBody}>
+      <div className={styles.formGroup}>
+        <label htmlFor="widgetPairCode">Widget code</label>
+        <input
+          id="widgetPairCode"
+          type="text"
+          value={pairCode}
+          onChange={(event) => setPairCode(event.target.value)}
+          placeholder="The WIDGET_PAIR_CODE you set on the computer"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <span className={styles.hint}>
+          The widget reads your Beeper inbox from a small server running next to
+          Beeper Desktop. This code is how that server recognises your glasses.
+        </span>
+      </div>
+
+      {manifest?.isPlaceholder && (
+        <p className={styles.inlineError}>
+          This build points the widget at a placeholder address. Rebuild the
+          package with WIDGET_BASE_URL set to your widget server URL.
+        </p>
+      )}
+
+      {manifest?.endpoint && (
+        <div className={styles.formGroup}>
+          <label>Widget server</label>
+          <span className={styles.hint}>
+            {manifest.endpoint}
+            {manifest.notifyEndpoint
+              ? ` · notifications at ${manifest.notifyEndpoint}`
+              : ""}
+          </span>
+        </div>
+      )}
+
+      {message && (
+        <p
+          className={
+            message.kind === "error" ? styles.inlineError : styles.hint
+          }
+        >
+          {message.text}
+        </p>
+      )}
+
+      {preview && (
+        <pre className={styles.widgetPreview}>
+          {`${preview.headline}\n${"-".repeat(32)}\n${preview.card}`}
+        </pre>
+      )}
+
+      <div className={styles.widgetActions}>
+        <button
+          type="submit"
+          className={styles.saveButton}
+          disabled={isSaving}
+        >
+          {isSaving ? "Saving..." : "Save widget code"}
+        </button>
+        <button
+          type="button"
+          className={styles.cancelButton}
+          onClick={handleTest}
+          disabled={isTesting || !manifest?.endpoint || manifest.isPlaceholder}
+        >
+          {isTesting ? "Testing..." : "Test connection"}
+        </button>
+      </div>
+
+      <div className={styles.widgetSteps}>
+        <p className={styles.hint}>
+          <strong>1.</strong> On the computer running Beeper Desktop, start the
+          widget server with <code>WIDGET_PAIR_CODE</code> and your Beeper
+          token: <code>npm run widget</code>.
+        </p>
+        <p className={styles.hint}>
+          <strong>2.</strong> Share it privately with{" "}
+          <code>tailscale serve --bg --https=443 http://127.0.0.1:8787</code>,
+          then rebuild the app with{" "}
+          <code>WIDGET_BASE_URL=https://your-machine.tailnet.ts.net</code>.
+        </p>
+        <p className={styles.hint}>
+          <strong>3.</strong> In the Even Realities App, add Message Lens to the
+          Dashboard (five slots) to see the summary on the glasses.
+        </p>
+        <p className={styles.hint}>
+          <strong>4.</strong> For notifications, install a Private build, then
+          enable Glasses notifications under{" "}
+          <em>Settings → General → Notifications → Sources → Plugins</em> and
+          the pop-ups switch. QR preview never delivers notifications.
+        </p>
+      </div>
+    </form>
+  );
+}
+
 // Settings Modal Component (for modal overlay use)
 function SettingsModal({
   onSave,
@@ -1753,15 +1957,26 @@ function SettingsModal({
           >
             Speech
           </button>
+          <button
+            type="button"
+            className={`${styles.settingsTab} ${
+              activeTab === "widget" ? styles.settingsTabActive : ""
+            }`}
+            onClick={() => setActiveTab("widget")}
+          >
+            Widget
+          </button>
         </div>
 
         {activeTab === "beeper" ? (
           <BeeperSettingsPane onSave={onSave} savedConfig={apiConfig} />
-        ) : (
+        ) : activeTab === "speech" ? (
           <SpeechSettingsPane
             onSave={onSaveSpeech}
             speechSettings={speechSettings}
           />
+        ) : (
+          <WidgetSettingsPane />
         )}
 
         <div className={styles.modalFooterActions}>

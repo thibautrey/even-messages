@@ -1,6 +1,6 @@
 {
   "name": "even-messages",
-  "version": "1.0.12",
+  "version": "1.2.0",
   "private": true,
   "description": "Smart glasses messaging app using the Beeper API",
   "scripts": {
@@ -10,6 +10,13 @@
     "lint": "eslint src --ext ts,tsx",
     "test": "node --test",
     "type-check": "tsc --noEmit",
+    "widget": "node server/index.mjs",
+    "widget:dev": "node --watch server/index.mjs",
+    "widget:manifest": "node scripts/write-widget-manifest.mjs",
+    "widget:check": "node scripts/check-widget.mjs",
+    "widget:icon": "node scripts/make-widget-icon.mjs",
+    "predev": "npm run widget:manifest",
+    "prebuild": "npm run widget:manifest && npm run widget:check",
     "qr": "evenhub qr --http --port 5173",
     "pack": "npm run build && evenhub pack app.json dist --sdk-ver 0.0.16 -o messages.ehpk"
   },

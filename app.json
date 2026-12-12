@@ -1,8 +1,8 @@
 {
   "edition": "202601",
   "entrypoint": "index.html",
-  "min_app_version": "2.2.10",
-  "min_sdk_version": "0.0.12",
+  "min_app_version": "2.5.0",
+  "min_sdk_version": "0.0.16",
   "name": "Message Lens",
   "package_id": "solutions.pleiades.evenmessages",
   "permissions": [
@@ -14,6 +14,7 @@
         "http://localhost:23373",
         "https://www.beeper.com/",
         "https://github.com/thibautrey/even-messages/blob/main/docs/TAILSCALE_SETUP.md",
+        "https://github.com/thibautrey/even-messages/blob/main/docs/WIDGETS_SETUP.md",
         "https://reactjs.org/docs/error-decoder.html?invariant="
       ]
     },
@@ -25,5 +26,5 @@
   "supported_languages": [
     "en"
   ],
-  "version": "1.0.12"
+  "version": "1.2.0"
 }

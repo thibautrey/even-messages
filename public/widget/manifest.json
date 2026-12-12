@@ -1,0 +1,59 @@
+{
+  "layout": "layout.json",
+  "icon": "icon.png",
+  "config": {
+    "pair": {
+      "type": "string",
+      "source": {
+        "localStorage": "lensWidgetPair"
+      },
+      "required": true
+    }
+  },
+  "interval": {
+    "seconds": 300
+  },
+  "data": {
+    "interval": 300,
+    "endpoint": "https://message-lens.invalid/widget",
+    "request": {
+      "method": "GET",
+      "url": "https://message-lens.invalid/widget",
+      "query": {
+        "pair": {
+          "from": "config.pair"
+        }
+      }
+    },
+    "responseMap": {
+      "headline": "$.headline",
+      "card": "$.card",
+      "expanded": "$.expanded"
+    }
+  },
+  "defaultData": {
+    "config": {
+      "pair": ""
+    },
+    "response": {
+      "headline": "Message Lens",
+      "card": "Pair the widget in Settings",
+      "expanded": "Pair it in Settings > Widget"
+    }
+  },
+  "bindings": {
+    "headline": {
+      "from": "data.headline"
+    },
+    "cardBody": {
+      "from": "data.card"
+    },
+    "expandedBody": {
+      "from": "data.expanded"
+    }
+  },
+  "notify": {
+    "interval": 60,
+    "endpoint": "https://message-lens.invalid/notify"
+  }
+}
