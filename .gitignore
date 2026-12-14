@@ -15,6 +15,7 @@ dist-ssr/
 .idea/
 *.swp
 *.swo
+.opencode
 
 # OS
 .DS_Store
