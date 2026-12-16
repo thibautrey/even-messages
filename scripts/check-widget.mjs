@@ -163,8 +163,26 @@ export function validateWidget({ manifest, layout, iconSize, files = [] }) {
     } else if (!Array.isArray(source.values) && source.value === undefined) {
       warn.push(`config.${key} has no source: the App cannot fill it`)
     }
-    if (spec?.required && !manifest?.defaultData?.config) {
-      warn.push(`config.${key} is required but defaultData.config is empty`)
+    const sample = manifest?.defaultData?.config?.[key]
+    const sampleMissing = sample === undefined || sample === null || sample === ''
+    if (spec?.required && sampleMissing) {
+      issues.push(
+        `defaultData.config.${key} must be a non-empty representative value for required config.${key}`,
+      )
+    }
+    if (sample !== undefined && sample !== null) {
+      const expectedType = spec?.type
+      const actualType = Array.isArray(sample) ? 'array' : typeof sample
+      if (expectedType && actualType !== expectedType) {
+        issues.push(
+          `defaultData.config.${key} is ${actualType}, expected ${expectedType} for config.${key}`,
+        )
+      }
+      if (Array.isArray(spec?.enum) && !spec.enum.includes(sample)) {
+        issues.push(
+          `defaultData.config.${key} is not one of config.${key}.enum`,
+        )
+      }
     }
   }
 

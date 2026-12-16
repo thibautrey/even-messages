@@ -33,7 +33,7 @@
   },
   "defaultData": {
     "config": {
-      "pair": ""
+      "pair": "example-pair-code"
     },
     "response": {
       "headline": "Message Lens",

@@ -78,7 +78,10 @@ export function buildManifest(baseUrl) {
       },
     },
     defaultData: {
-      config: { pair: '' },
+      // Even App rejects a required setting whose defaultData example is empty
+      // ("violates config constraints"). This sample is replaced by the saved
+      // localStorage value (lensWidgetPair) at runtime.
+      config: { pair: 'example-pair-code' },
       response: {
         headline: 'Message Lens',
         card: 'Pair the widget in Settings',

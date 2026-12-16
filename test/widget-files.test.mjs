@@ -59,6 +59,19 @@ test("the manifest declares notifications with a separate endpoint", () => {
   assert.notEqual(manifest.notify.endpoint, manifest.data.endpoint);
   assert.equal(manifest.config.pair.required, true);
   assert.equal(manifest.config.pair.source.localStorage, "lensWidgetPair");
+  assert.ok(manifest.defaultData.config.pair.length > 0);
+});
+
+test("the validator rejects a required config whose defaultData example is empty", () => {
+  const broken = JSON.parse(JSON.stringify(manifest));
+  broken.defaultData.config.pair = "";
+  const { issues } = validateWidget({
+    manifest: broken,
+    layout,
+    iconSize: pngSize(icon),
+    files: ["manifest.json", "layout.json", manifest.icon],
+  });
+  assert.ok(issues.some((issue) => issue.includes("defaultData.config.pair")));
 });
 
 test("the validator rejects a manifest without the notify interval", () => {
